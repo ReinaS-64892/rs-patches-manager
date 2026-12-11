@@ -7,13 +7,16 @@ use std::time::Duration;
 use anti_webui::core::channel::ui_channel;
 use anti_webui::prelude::*;
 use rs_patches_manager::config;
-use rs_patches_manager::quad::{Analysis, IPC_ROOT, Ipc, Report, Settings, Targets};
+use rs_patches_manager::quad::{
+    Analysis, ApprovalSource, IPC_ROOT, Ipc, Report, Settings, Targets,
+};
 use rs_patches_manager::world::World;
 
 pub enum Command {
     World(Option<World>),
     Settings(Settings),
     Hide(String),
+    HideApproved(u64, ApprovalSource, String),
     Approve(String, String, String),
     Stop,
 }
@@ -22,6 +25,23 @@ pub enum Command {
 struct Snapshot {
     status: String,
     candidates: Vec<(String, Report, bool)>,
+    approved: Vec<ApprovedRow>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ApprovedRow {
+    generation: u64,
+    source: ApprovalSource,
+    report: Report,
+    current_world: bool,
+    can_hide: bool,
+    hidden: bool,
+}
+
+fn toggle_hide(hidden: &mut BTreeMap<String, Report>, report: &Report) {
+    if hidden.remove(report.draw_key()).is_none() {
+        hidden.insert(report.draw_key().to_owned(), report.clone());
+    }
 }
 
 pub fn panel() -> (Div, Sender<Command>) {
@@ -38,7 +58,7 @@ pub fn panel() -> (Div, Sender<Command>) {
             let mut targets = Targets::load(&config::path()?)?;
             let mut settings = Settings::default();
             let mut world: Option<World> = None;
-            let mut hidden = BTreeSet::new();
+            let mut hidden = BTreeMap::new();
             let mut approved = BTreeSet::new();
             let mut suggestions: BTreeMap<String, Report> = BTreeMap::new();
             let mut generation = 0u64;
@@ -60,10 +80,23 @@ pub fn panel() -> (Div, Sender<Command>) {
                     Ok(Command::Hide(key)) => {
                         if settings.enabled
                             && settings.analysis != Analysis::Off
-                            && suggestions.contains_key(&key)
-                            && !hidden.remove(&key)
+                            && let Some(report) = suggestions.get(&key)
                         {
-                            hidden.insert(key);
+                            toggle_hide(&mut hidden, report);
+                        }
+                    }
+                    Ok(Command::HideApproved(row_generation, source, name)) => {
+                        if row_generation == generation
+                            && settings.enabled
+                            && settings.analysis != Analysis::Off
+                            && let Some((_, report)) =
+                                targets.approved().find(|(origin, report)| {
+                                    *origin == source
+                                        && report.name == name
+                                        && report.for_world(world.as_ref())
+                                })
+                        {
+                            toggle_hide(&mut hidden, report);
                         }
                     }
                     Ok(Command::Approve(key, world_size, split_size)) => {
@@ -74,7 +107,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                             {
                                 Ok(()) => {
                                     approved.insert(report.name.clone());
-                                    hidden.remove(&key);
+                                    hidden.remove(report.draw_key());
                                     status = Some("承認済み対象を保存しました".into());
                                 }
                                 Err(error) => {
@@ -95,11 +128,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                     ipc.reset_session();
                 }
                 let active = targets.active(world.as_ref());
-                let debug_hide: Vec<_> = hidden
-                    .iter()
-                    .filter_map(|key| suggestions.get(key))
-                    .cloned()
-                    .collect();
+                let debug_hide: Vec<_> = hidden.values().cloned().collect();
                 let result = ipc.publish(settings, &active, &debug_hide);
                 if result.is_ok() && settings.enabled && settings.analysis != Analysis::Off {
                     suggestions = ipc
@@ -109,15 +138,47 @@ pub fn panel() -> (Div, Sender<Command>) {
                         .map(|report| (format!("{generation}:{}", report.name), report))
                         .collect();
                 }
+                let send_count = if settings.enabled && settings.distance {
+                    active
+                        .iter()
+                        .filter(|report| !hidden.contains_key(report.draw_key()))
+                        .count()
+                } else {
+                    0
+                };
+                let mut approved_rows: Vec<_> = targets
+                    .approved()
+                    .map(|(source, report)| {
+                        let current_world = report.for_world(world.as_ref());
+                        ApprovedRow {
+                            generation,
+                            source,
+                            report: report.clone(),
+                            current_world,
+                            can_hide: current_world
+                                && settings.enabled
+                                && settings.analysis != Analysis::Off,
+                            hidden: current_world && hidden.contains_key(report.draw_key()),
+                        }
+                    })
+                    .collect();
+                approved_rows.sort_by_key(|row| !row.current_world);
                 let next = Snapshot {
                     status: status.unwrap_or_else(|| match result {
-                        Ok(()) => format!("現在の再分割対象 {} 件", active.len()),
+                        Ok(()) => format!("IPC で送信した再分割対象 {send_count} 件"),
                         Err(error) => format!("QS IPC を更新できませんでした ({error})"),
                     }),
                     candidates: suggestions
                         .iter()
-                        .map(|(key, report)| (key.clone(), report.clone(), hidden.contains(key)))
+                        .map(|(key, report)| {
+                            (
+                                key.clone(),
+                                report.clone(),
+                                hidden.contains_key(report.draw_key()),
+                            )
+                        })
                         .collect(),
+                    approved: approved_rows,
                 };
                 if next != previous {
                     update.send(next.clone());
@@ -149,6 +210,7 @@ pub fn panel() -> (Div, Sender<Command>) {
     });
 
     let actions = send.clone();
+    let approved_actions = send.clone();
     let view =
         div()
             .flex()
@@ -170,6 +232,68 @@ pub fn panel() -> (Div, Sender<Command>) {
                         ],
                     ))
                     .child(text(move || snapshot.get().status))
+                    .child(label("承認済み対象"))
+                    .child(show(
+                        move || !enabled.get() || analysis.get() == Analysis::Off,
+                        move || text("一時非表示は QS を有効にして解析モードを選ぶと使えます。"),
+                    ))
+                    .child(for_each(
+                        move || snapshot.get().approved,
+                        |row| {
+                            (
+                                row.generation,
+                                row.source == ApprovalSource::User,
+                                row.report.name.clone(),
+                                row.current_world,
+                                row.can_hide,
+                                row.hidden,
+                            )
+                        },
+                        move |row| {
+                            let send = approved_actions.clone();
+                            let source = match row.source {
+                                ApprovalSource::Bundled => "同梱",
+                                ApprovalSource::User => "ユーザー",
+                            };
+                            let world = row.report.world_name().unwrap_or("ワールド指定なし");
+                            let status = if row.hidden {
+                                " / 一時非表示"
+                            } else if !row.current_world {
+                                " / 別ワールド"
+                            } else {
+                                ""
+                            };
+                            let name = row.report.name.clone();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(4.0_f32)
+                                .child(text(format!(
+                                    "[{source}] {world} / {}{status}",
+                                    row.report.shape()
+                                )))
+                                .child(text(row.report.name).text_size(11.0_f32))
+                                .child(
+                                    button(if row.hidden {
+                                        "承認済みに戻す"
+                                    } else {
+                                        "一時非表示に移す"
+                                    })
+                                    .disabled(move || !row.can_hide)
+                                    .on_click(move |_| {
+                                        let _ = send.send(Command::HideApproved(
+                                            row.generation,
+                                            row.source,
+                                            name.clone(),
+                                        ));
+                                    }),
+                                )
+                        },
+                    ))
+                    .child(show(
+                        move || !snapshot.get().candidates.is_empty(),
+                        move || label("解析候補"),
+                    ))
                     .child(for_each(
                         move || snapshot.get().candidates,
                         |(key, _, hidden)| (key.clone(), *hidden),

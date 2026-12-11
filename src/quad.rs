@@ -55,6 +55,7 @@ pub struct Report {
     pub name: String,
     pub text: String,
     key: String,
+    draw_key: String,
     world_id: Option<String>,
     has_manual_size: bool,
 }
@@ -100,9 +101,9 @@ impl Report {
             .and_then(|(a, b)| {
                 Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?))
             });
-        if !triangles.is_some_and(|(a, b)| a > 0 && a <= b && b <= 1 << 18) {
-            return Err(invalid());
-        }
+        let (planar, total) = triangles
+            .filter(|&(a, b)| a > 0 && a <= b && b <= 1 << 18)
+            .ok_or_else(invalid)?;
         let shape = field(text, "# Shape:").unwrap_or_default();
         if !matches!(shape, "" | "Unity Quad" | "Unity Plane" | "generic plane") {
             return Err(invalid());
@@ -113,7 +114,9 @@ impl Report {
             .ok()
             .filter(|tag| *tag <= 98)
             .ok_or_else(invalid)?;
-        key.push_str(&format!(":{triangles:?}:{shape}:{topology}"));
+        // This identity follows DXVK's HiddenPlane comparison.
+        let draw_key = format!("{key}:{total}:{}:{topology}", shape == "Unity Quad");
+        key.push_str(&format!(":{planar}/{total}:{shape}:{topology}"));
         let world_id = field(text, "# VRChat World URL:").and_then(|url| {
             let id = url
                 .strip_prefix("https://vrchat.com/home/world/")?
@@ -132,6 +135,7 @@ impl Report {
             name: name.to_owned(),
             text: text.to_owned(),
             key,
+            draw_key,
             world_id,
             has_manual_size,
         })
@@ -170,7 +174,19 @@ impl Report {
         Self::parse(&self.name, &text)
     }
 
-    fn for_world(&self, world: Option<&World>) -> bool {
+    pub fn draw_key(&self) -> &str {
+        &self.draw_key
+    }
+
+    pub fn shape(&self) -> &str {
+        field(&self.text, "# Shape:").unwrap_or("Plane")
+    }
+
+    pub fn world_name(&self) -> Option<&str> {
+        field(&self.text, "# VRChat World Name:").or(self.world_id.as_deref())
+    }
+
+    pub fn for_world(&self, world: Option<&World>) -> bool {
         self.world_id
             .as_deref()
             .is_none_or(|id| world.is_some_and(|w| w.id == id))
@@ -251,6 +267,12 @@ fn read_reports(dir: &Path, limit: usize) -> io::Result<Vec<Report>> {
     Ok(reports.into_values().collect())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalSource {
+    Bundled,
+    User,
+}
+
 pub struct Targets {
     bundled: Vec<Report>,
     user: Vec<Report>,
@@ -301,6 +323,17 @@ impl Targets {
             }
         }
         active
+    }
+
+    pub fn approved(&self) -> impl Iterator<Item = (ApprovalSource, &Report)> {
+        self.bundled
+            .iter()
+            .map(|report| (ApprovalSource::Bundled, report))
+            .chain(
+                self.user
+                    .iter()
+                    .map(|report| (ApprovalSource::User, report)),
+            )
     }
 }
 
@@ -374,13 +407,23 @@ impl Ipc {
             self.session = Some(session);
         }
         let session = self.session.as_ref().unwrap().path();
-        let mut profiles = Vec::new();
-        for (role, report) in targets.iter().copied().map(|r| (b'V', r)).chain(
+        let hidden = if settings.enabled && settings.analysis != Analysis::Off {
             hidden
+        } else {
+            &[]
+        };
+        let targets = targets.iter().copied().filter(|target| {
+            !hidden
                 .iter()
-                .filter(|_| settings.analysis != Analysis::Off)
-                .map(|r| (b'H', r)),
-        ) {
+                .any(|entry| entry.draw_key() == target.draw_key())
+        });
+        let mut profiles = Vec::new();
+        let mut has_targets = false;
+        for (role, report) in targets
+            .map(|r| (b'V', r))
+            .chain(hidden.iter().map(|r| (b'H', r)))
+        {
+            has_targets |= role == b'V';
             profiles.push(role);
             profiles.extend_from_slice(report.text.as_bytes());
             profiles.push(0x1e);
@@ -397,7 +440,7 @@ impl Ipc {
             self.sent_profiles = profiles;
         }
         let enabled = settings.enabled
-            && (settings.analysis != Analysis::Off || settings.distance && !targets.is_empty());
+            && (settings.analysis != Analysis::Off || settings.distance && has_targets);
         let control = format!(
             "RSQS1 {} {} {} {}\n",
             u8::from(enabled),
@@ -488,7 +531,11 @@ mod tests {
             distance: false,
             enabled: true,
         };
-        ipc.publish(settings, &[report], std::slice::from_ref(report))?;
+        ipc.publish(
+            settings,
+            &[&targets.bundled[1]],
+            std::slice::from_ref(report),
+        )?;
         assert!(fs::read_to_string(root.join("control"))?.starts_with("RSQS1 1 1 0 "));
         let profiles = fs::read(ipc.session.as_ref().unwrap().path().join("profiles"))?;
         let mut records = profiles.split(|byte| *byte == 0x1e);
@@ -498,6 +545,46 @@ mod tests {
         assert!(ipc.suggestions()?.is_empty());
         drop(ipc);
         assert!(!root.join("control").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn temporarily_hides_an_approved_frozen_nocturne_target() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("config.json");
+        let mut targets = Targets::load(&config)?;
+        let world = World {
+            id: "wrld_29917391-8f96-4fd3-b65b-cf4d2f125160".into(),
+            name: Some("凍空の夜想曲".into()),
+        };
+        let bundled = targets.active(Some(&world))[0].clone();
+        targets.approve(&bundled.with_manual_sizes("3000", "20")?, Some(&world))?;
+        assert_eq!(targets.approved().count(), 10);
+        let active = targets.active(Some(&world));
+        assert_eq!(active.len(), 2);
+        assert!(
+            active
+                .iter()
+                .any(|report| report.draw_key() == bundled.draw_key())
+        );
+
+        let mut ipc = Ipc::open(&tmp.path().join("ipc"))?;
+        let settings = Settings {
+            analysis: Analysis::Full,
+            ..Settings::default()
+        };
+        ipc.publish(settings, &active, std::slice::from_ref(&bundled))?;
+        let path = ipc.session.as_ref().unwrap().path().join("profiles");
+        let roles = |packet: &[u8]| {
+            packet
+                .split(|byte| *byte == 0x1e)
+                .filter_map(|record| record.first().copied())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(roles(&fs::read(&path)?), [b'V', b'H']);
+        ipc.publish(settings, &active, &[])?;
+        assert_eq!(roles(&fs::read(&path)?), [b'V', b'V']);
+        assert_eq!(Targets::load(&config)?.user.len(), 1);
         Ok(())
     }
 }
