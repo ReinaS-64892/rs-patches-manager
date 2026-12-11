@@ -1,0 +1,82 @@
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use anti_webui::core::channel::ui_channel;
+use anti_webui::prelude::*;
+use rs_patches_manager::world::{LogSource, WorldMonitor, WorldStatus};
+
+pub fn run(source: LogSource) -> Result<(), Box<dyn std::error::Error>> {
+    App::new()
+        .title("RS Patches Manager")
+        .app_id("rs-patches-manager")
+        .size(620, 290)
+        .run(move || world_view(source))
+}
+
+fn world_view(source: LogSource) -> Div {
+    let status = signal(None);
+    let update = ui_channel(move |snapshot| status.set(Some(snapshot)));
+    let (stop, wait) = mpsc::channel::<()>();
+    on_cleanup(move || drop(stop));
+    if let Err(error) = thread::Builder::new()
+        .name("vrchat-log".into())
+        .spawn(move || {
+            let mut monitor = WorldMonitor::new(source);
+            let mut last = None;
+            loop {
+                let snapshot = monitor.poll().map_err(|error| error.to_string());
+                if last.as_ref() != Some(&snapshot) {
+                    update.send(snapshot.clone());
+                    last = Some(snapshot);
+                }
+                if wait.recv_timeout(Duration::from_secs(1)) != Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    break;
+                }
+            }
+        })
+    {
+        status.set(Some(Err(error.to_string())));
+    }
+
+    div()
+        .size_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .p(24.0_f32)
+        .gap(16.0_f32)
+        .dyn_style(|s| s.bg(theme().surface_muted).text_color(theme().text))
+        .child(heading("VRChat のワールド"))
+        .child(
+            card()
+                .gap(10.0_f32)
+                .child(text("最新ログの状態").dyn_style(|s| s.text_color(theme().text_muted)))
+                .child(
+                    text(move || match status.get() {
+                        None => "ログを確認中".into(),
+                        Some(Ok(WorldStatus::WaitingForLog)) => "ログの作成を待っています".into(),
+                        Some(Ok(WorldStatus::OutsideWorld)) => {
+                            "参加中のワールドはありません".into()
+                        }
+                        Some(Ok(WorldStatus::InWorld(world))) => world
+                            .name
+                            .unwrap_or_else(|| "ワールド名がログにありません".into()),
+                        Some(Err(error)) => format!("ログを読み込めませんでした\n{error}"),
+                    })
+                    .text_size(20.0_f32)
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(show(
+                    move || matches!(status.get(), Some(Ok(WorldStatus::InWorld(_)))),
+                    move || {
+                        text(move || match status.get() {
+                            Some(Ok(WorldStatus::InWorld(world))) => world.id,
+                            _ => String::new(),
+                        })
+                        .dyn_style(|s| s.text_color(theme().text_muted))
+                    },
+                )),
+        )
+}

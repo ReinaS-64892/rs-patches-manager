@@ -1,0 +1,16 @@
+[package]
+name = "rs-patches-manager"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:anti-webui"]
+
+[dependencies]
+anti-webui = { git = "https://github.com/bea4dev/AntiWebUI", rev = "67d3d5e7f11ed398680ccdfa76c8ab78c0aeff7b", default-features = false, features = ["wayland", "x11"], optional = true }
+steamlocate = "2.1.1"
+vrchat-output-log = "0.1.0"
+
+[dev-dependencies]
+tempfile = "3"
