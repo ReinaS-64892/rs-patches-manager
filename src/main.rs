@@ -2,16 +2,20 @@ use std::ffi::OsString;
 use std::io;
 use std::thread;
 
+use rs_patches_manager::dfr_settings;
 use rs_patches_manager::gaze::{GAZE_PATH, GazeSample, GazeWriter, HEARTBEAT_INTERVAL};
 use rs_patches_manager::world::{LogSource, WorldMonitor, WorldStatus};
 
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
+mod dfr_panel;
+#[cfg(feature = "desktop")]
 mod gaze_debug;
 
 const USAGE: &str = "使い方: rs-patches-manager [--once] [--log-file PATH | --log-dir PATH]\n\
             rs-patches-manager --gaze-shm\n\
+            rs-patches-manager --dfr-settings key=value ... | reset\n\
     --once      ログ上のワールドを端末に表示して終了\n\
     --log-file  指定したログファイルを読む\n\
     --log-dir   指定したフォルダーの最新ログを読む\n\
@@ -19,6 +23,16 @@ const USAGE: &str = "使い方: rs-patches-manager [--once] [--log-file PATH | -
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if_eq("--dfr-settings").is_some() {
+        let assignments = args
+            .map(|arg| arg.into_string().map_err(|arg| invalid(&arg)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let values = assignments.iter().map(String::as_str).collect::<Vec<_>>();
+        let path = dfr_settings::path();
+        dfr_settings::write(&path, &values)?;
+        println!("DFR 設定を {} に書き込みました", path.display());
+        return Ok(());
+    }
     if args.next_if_eq("--gaze-shm").is_some() {
         if let Some(arg) = args.next() {
             return Err(invalid(&arg).into());

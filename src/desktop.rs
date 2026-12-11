@@ -6,7 +6,7 @@ use anti_webui::core::channel::ui_channel;
 use anti_webui::prelude::*;
 use rs_patches_manager::world::{LogSource, WorldMonitor, WorldStatus};
 
-use crate::gaze_debug;
+use crate::{dfr_panel, gaze_debug};
 
 pub fn run(source: LogSource) -> Result<(), Box<dyn std::error::Error>> {
     App::new()
@@ -27,6 +27,7 @@ fn main_view(source: LogSource) -> Div {
         .gap(24.0_f32)
         .dyn_style(|s| s.bg(theme().surface_muted).text_color(theme().text))
         .child(world_view(source))
+        .child(dfr_panel::panel())
         .child(gaze_debug::panel(gaze))
 }
 

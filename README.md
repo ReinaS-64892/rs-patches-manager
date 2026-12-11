@@ -30,6 +30,20 @@ cargo run --locked --no-default-features -- --gaze-shm
 
 共有メモリに書き込めるプロセスは同時に 1 つです。別の送信元が動作している場合、画面に接続エラーが表示され、接続を自動で再試行します。描画への反映を確認するには、パッチ適用済みの DXVK で DFR を有効にしたゲームを起動します。
 
+## DXVK-DFR の実行時設定
+
+通常画面の「DXVK-DFR」から有効・無効と高／中解像度の範囲を切り替えられます。設定は `/dev/shm/vrchat_dfr_settings` に書き込まれ、対応版 DXVK が約 100 ms 間隔で読み取ります。UI の「書き込みました」は送信完了を示します。DXVK が設定を読み取ったことは、DXVK ログの `GazeVRS: IPC updated` で確認できます。
+
+CLI では環境変数に相当する設定をまとめて送信できます。
+
+```sh
+cargo run --locked --no-default-features -- --dfr-settings enabled=on full-area=45 mid-area=65 format=97 coarse=auto
+cargo run --locked --no-default-features -- --dfr-settings enabled=off
+cargo run --locked --no-default-features -- --dfr-settings reset
+```
+
+追加のキーは `r1`、`r2`、`min-size`、`debug`、`dot`、`dot-radius`、`samples`、`size`、`fake`、`flip-y`、`swap-eyes`、`gain-y`、`fixed-y`、`flipx-l`、`flipx-r`、`flipy-l`、`flipy-r` です。`size` は `2560x1440` または `auto`、`fake` は `off`、`x`、`y`、`circle`、`fixed`、`grid` を指定します。`key=default` で個別の上書きを解除します。別のゲーム用に分けるには、DXVK の `DXVK_GAZE_CONTROL_FILE` と管理ツールの `RS_PATCHES_DFR_CONTROL_FILE` に、同じファイルをそれぞれ Wine と Linux のパスで指定します。
+
 ## 開発
 
 `src/world.rs` がログとワールド状態を管理し、`src/gaze.rs` が視線サンプルを書き込みます。AntiWebUI での表示と操作は `src/desktop.rs` と `src/gaze_debug.rs` が担当します。コアのテストは `cargo test --locked --no-default-features` で実行できます。
