@@ -333,6 +333,11 @@ impl Ipc {
             .mode(0o600)
             .open(root.join("lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
+        match fs::remove_file(root.join("control")) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
         // With the writer lock held, old sessions can only belong to a stopped Manager.
         for entry in fs::read_dir(root)? {
             let entry = entry?;
@@ -413,6 +418,7 @@ impl Ipc {
 impl Drop for Ipc {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.root.join("control"));
+        self.session = None;
     }
 }
 
