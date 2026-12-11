@@ -28,6 +28,13 @@ struct Snapshot {
     approved: Vec<ApprovedRow>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovedFilter {
+    CurrentWorld,
+    All,
+    Other,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct ApprovedRow {
     generation: u64,
@@ -49,6 +56,7 @@ pub fn panel() -> (Div, Sender<Command>) {
     let enabled = signal(defaults.enabled);
     let analysis = signal(defaults.analysis);
     let distance = signal(defaults.distance);
+    let approved_filter = signal(ApprovedFilter::CurrentWorld);
     let snapshot = signal(Snapshot::default());
     let update = ui_channel(move |next| snapshot.set(next));
     let (send, receive) = mpsc::channel();
@@ -148,20 +156,17 @@ pub fn panel() -> (Div, Sender<Command>) {
                 };
                 let mut approved_rows: Vec<_> = targets
                     .approved()
-                    .filter(|(source, report)| {
-                        *source == ApprovalSource::User || report.matches_world(world.as_ref())
-                    })
                     .map(|(source, report)| {
-                        let current_world = report.for_world(world.as_ref());
+                        let applicable = report.for_world(world.as_ref());
                         ApprovedRow {
                             generation,
                             source,
                             report: report.clone(),
-                            current_world,
-                            can_hide: current_world
+                            current_world: report.matches_world(world.as_ref()),
+                            can_hide: applicable
                                 && settings.enabled
                                 && settings.analysis != Analysis::Off,
-                            hidden: current_world && hidden.contains_key(report.draw_key()),
+                            hidden: applicable && hidden.contains_key(report.draw_key()),
                         }
                     })
                     .collect();
@@ -236,12 +241,32 @@ pub fn panel() -> (Div, Sender<Command>) {
                     ))
                     .child(text(move || snapshot.get().status))
                     .child(label("承認済み対象"))
+                    .child(select(
+                        approved_filter,
+                        vec![
+                            (ApprovedFilter::CurrentWorld, "今いるワールド".into()),
+                            (ApprovedFilter::All, "すべて".into()),
+                            (ApprovedFilter::Other, "その他すべて".into()),
+                        ],
+                    ))
                     .child(show(
                         move || !enabled.get() || analysis.get() == Analysis::Off,
                         move || text("一時非表示は QS を有効にして解析モードを選ぶと使えます。"),
                     ))
                     .child(for_each(
-                        move || snapshot.get().approved,
+                        move || {
+                            let filter = approved_filter.get();
+                            snapshot
+                                .get()
+                                .approved
+                                .into_iter()
+                                .filter(|row| match filter {
+                                    ApprovedFilter::CurrentWorld => row.current_world,
+                                    ApprovedFilter::All => true,
+                                    ApprovedFilter::Other => !row.current_world,
+                                })
+                                .collect()
+                        },
                         |row| {
                             (
                                 row.generation,
@@ -258,10 +283,11 @@ pub fn panel() -> (Div, Sender<Command>) {
                                 ApprovalSource::Bundled => "同梱",
                                 ApprovalSource::User => "ユーザー",
                             };
-                            let world = row.report.world_name().unwrap_or("ワールド指定なし");
+                            let world_name = row.report.world_name();
+                            let world = world_name.unwrap_or("ワールド指定なし");
                             let status = if row.hidden {
                                 " / 一時非表示"
-                            } else if !row.current_world {
+                            } else if !row.current_world && world_name.is_some() {
                                 " / 別ワールド"
                             } else {
                                 ""
