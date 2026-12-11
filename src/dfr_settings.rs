@@ -43,7 +43,8 @@ pub fn path() -> PathBuf {
         .unwrap_or_else(|| "/dev/shm/vrchat_dfr_settings".into())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct ManagerSettings {
     pub enabled: bool,
     pub format: u32,
@@ -58,7 +59,7 @@ pub struct ManagerSettings {
 impl Default for ManagerSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             format: 97,
             flip_y: true,
             full_area: 10.0,
@@ -71,13 +72,29 @@ impl Default for ManagerSettings {
 }
 
 impl ManagerSettings {
-    pub fn publish(self, path: &Path) -> io::Result<()> {
+    pub(crate) fn validate(self) -> io::Result<()> {
+        if ![self.full_area, self.mid_area]
+            .into_iter()
+            .all(|value| (0.0..=100.0).contains(&value))
+            || self.format > i32::MAX as u32
+            || !(1..=1024).contains(&self.dot_radius)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DFR 設定値が範囲外です",
+            ));
+        }
         if self.full_area > self.mid_area {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "高解像度の範囲は、中解像度までの範囲以下にしてください",
             ));
         }
+        Ok(())
+    }
+
+    pub fn publish(self, path: &Path) -> io::Result<()> {
+        self.validate()?;
         let values = [
             format!("enabled={}", u8::from(self.enabled)),
             format!("format={}", self.format),
@@ -299,7 +316,7 @@ mod tests {
         write(
             &path,
             &[
-                "enabled=off",
+                "enabled=on",
                 "format=44",
                 "fake=grid",
                 "full-area=80",
@@ -311,7 +328,7 @@ mod tests {
         let bytes = std::fs::read(path)?;
         let word = |i: usize| u32::from_le_bytes(bytes[i * 4..][..4].try_into().unwrap());
         let expected = [
-            (0, 1),
+            (0, 0),
             (3, 10.0_f32.to_bits()),
             (4, 15.0_f32.to_bits()),
             (7, 0),

@@ -36,9 +36,27 @@ cargo run --locked --no-default-features -- --gaze-shm
 
 ## DXVK-DFR の実行時設定
 
-通常起動すると、管理ツールは DFR を有効にし、高解像度 `10%`、中解像度まで `15%`、フォーマット `97`、上下反転オン、デバッグログと視線ドットはオフ、ドット半径 `8 px` を送信します。「DXVK-DFR」欄からすべて変更できます。フォーマットを `0` にすると、描画パスをフォーマットで絞り込みません。
+初回起動時は DFR オフ、高解像度 `10%`、中解像度まで `15%`、フォーマット `97`、上下反転オン、デバッグログと視線ドットはオフ、ドット半径 `8 px` です。フォーマットを `0` にすると、描画パスをフォーマットで絞り込みません。
 
-高・中解像度の範囲はスライダーと数値欄で調整できます。有効な変更はすぐに `/dev/shm/vrchat_dfr_settings` に書き込まれ、入力中の値が不正な間は直前の設定を維持します。「管理ツールの設定を使う」をオフにすると環境変数の設定に戻ります。対応版 DXVK は IPC を約 100 ms 間隔で読み取り、変更を検出すると `GazeVRS: IPC updated` をログに出します。
+高・中解像度の範囲はスライダーと数値欄で調整できます。有効な変更はすぐに `/dev/shm/vrchat_dfr_settings` に書き込まれ、入力中の値が不正な間は直前の設定を維持します。「DFR管理機能の無効化」をオンにすると環境変数の設定に戻ります。対応版 DXVK は IPC を約 100 ms 間隔で読み取り、変更を検出すると `GazeVRS: IPC updated` をログに出します。
+
+画面の設定は `$XDG_CONFIG_HOME/rs-patches-manager/config.json` に自動保存され、次回起動時に復元されます。`XDG_CONFIG_HOME` が未設定または相対パスの場合は `~/.config/rs-patches-manager/config.json` を使用します。
+
+```json
+{
+  "DXVK-DFR": {
+    "enabled": false,
+    "full_area": 10.0,
+    "mid_area": 15.0,
+    "format": 97,
+    "flip_y": true,
+    "debug": false,
+    "dot": false,
+    "dot_radius": 8,
+    "management_disabled": false
+  }
+}
+```
 
 CLI では環境変数に相当する設定をまとめて送信できます。
 
