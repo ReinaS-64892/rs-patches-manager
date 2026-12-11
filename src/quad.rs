@@ -1,0 +1,497 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use tempfile::{NamedTempFile, TempDir};
+
+use crate::world::World;
+
+pub const IPC_ROOT: &str = "/dev/shm/vrchat_qs";
+const REPORT_LIMIT: usize = 16 * 1024;
+const IPC_LIMIT: usize = 1024 * 1024;
+pub const MAX_SUGGESTIONS: usize = 256;
+
+include!(concat!(env!("OUT_DIR"), "/quad_targets.rs"));
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Analysis {
+    #[default]
+    Off,
+    Primitive,
+    Full,
+}
+
+impl Analysis {
+    fn wire(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Primitive => 1,
+            Self::Full => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub enabled: bool,
+    pub analysis: Analysis,
+    pub distance: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            analysis: Analysis::Off,
+            distance: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub name: String,
+    pub text: String,
+    key: String,
+    world_id: Option<String>,
+    has_manual_size: bool,
+}
+
+fn field<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix(prefix))
+        .next_back()
+        .map(str::trim)
+}
+
+impl Report {
+    pub fn parse(name: &str, text: &str) -> io::Result<Self> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("QS レポートの形式が不正です ({name})"),
+            )
+        };
+        if text.len() > REPORT_LIMIT
+            || !name.ends_with(".conf")
+            || name.len() > 240
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+            || text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            || text.lines().next().map(str::trim) != Some("# Plane analysis report")
+        {
+            return Err(invalid());
+        }
+        let mut key = String::new();
+        for label in ["# VS SHA-1:", "# PS SHA-1:", "# Geometry SHA-1:"] {
+            let hash = field(text, label).ok_or_else(invalid)?;
+            if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(invalid());
+            }
+            key.push_str(&hash.to_ascii_lowercase());
+        }
+        let triangles = field(text, "# Planar triangles:")
+            .and_then(|v| v.split_once('/'))
+            .and_then(|(a, b)| {
+                Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?))
+            });
+        if !triangles.is_some_and(|(a, b)| a > 0 && a <= b && b <= 1 << 18) {
+            return Err(invalid());
+        }
+        let shape = field(text, "# Shape:").unwrap_or_default();
+        if !matches!(shape, "" | "Unity Quad" | "Unity Plane" | "generic plane") {
+            return Err(invalid());
+        }
+        let topology = field(text, "# Input topology tag:")
+            .unwrap_or("0")
+            .parse::<u8>()
+            .ok()
+            .filter(|tag| *tag <= 98)
+            .ok_or_else(invalid)?;
+        key.push_str(&format!(":{triangles:?}:{shape}:{topology}"));
+        let world_id = field(text, "# VRChat World URL:").and_then(|url| {
+            let id = url
+                .strip_prefix("https://vrchat.com/home/world/")?
+                .split('/')
+                .next()?;
+            valid_world(id).then(|| id.to_owned())
+        });
+        let has_manual_size = ["# Manual world size (m):", "# Manual split size (m):"]
+            .iter()
+            .any(|label| {
+                field(text, label)
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .is_some_and(|value| value.is_finite() && value > 0.0)
+            });
+        Ok(Self {
+            name: name.to_owned(),
+            text: text.to_owned(),
+            key,
+            world_id,
+            has_manual_size,
+        })
+    }
+
+    pub fn with_manual_sizes(&self, world_size: &str, split_size: &str) -> io::Result<Self> {
+        if world_size.trim().is_empty() && split_size.trim().is_empty() {
+            return Ok(self.clone());
+        }
+        let mut text = self.text.clone();
+        for (label, input) in [
+            ("# Manual world size (m):", world_size),
+            ("# Manual split size (m):", split_size),
+        ] {
+            if input.trim().is_empty() {
+                continue;
+            }
+            let size = input
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "手動サイズには正の数を指定してください",
+                    )
+                })?;
+            text = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with(label))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            text.push_str(&format!("{label} {size}\n"));
+        }
+        Self::parse(&self.name, &text)
+    }
+
+    fn for_world(&self, world: Option<&World>) -> bool {
+        self.world_id
+            .as_deref()
+            .is_none_or(|id| world.is_some_and(|w| w.id == id))
+    }
+
+    fn with_world(&self, world: Option<&World>) -> io::Result<Self> {
+        let Some(world) = world.filter(|world| valid_world(&world.id)) else {
+            return Ok(self.clone());
+        };
+        let mut text: String = self
+            .text
+            .lines()
+            .filter(|line| {
+                !line.starts_with("# VRChat World Name:")
+                    && !line.starts_with("# VRChat World URL:")
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        if let Some(name) = &world.name {
+            let name: String = name.chars().filter(|c| !c.is_control()).collect();
+            text.push_str(&format!("\n# VRChat World Name: {name}\n"));
+        }
+        text.push_str(&format!(
+            "# VRChat World URL: https://vrchat.com/home/world/{}/info\n",
+            world.id
+        ));
+        Self::parse(&self.name, &text)
+    }
+}
+
+fn valid_world(id: &str) -> bool {
+    id.strip_prefix("wrld_").is_some_and(|uuid| {
+        uuid.len() == 36
+            && uuid.bytes().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == b'-',
+                _ => c.is_ascii_hexdigit(),
+            })
+    })
+}
+
+fn atomic_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = path.parent().expect("QS paths have a parent");
+    let mut staged = NamedTempFile::new_in(dir)?;
+    staged.write_all(data)?;
+    staged.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn read_reports(dir: &Path, limit: usize) -> io::Result<Vec<Report>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut reports = BTreeMap::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| name.ends_with(".conf")) else {
+            continue;
+        };
+        let mut text = Vec::new();
+        File::open(entry.path())?
+            .take((REPORT_LIMIT + 1) as u64)
+            .read_to_end(&mut text)?;
+        if let Ok(text) = std::str::from_utf8(&text)
+            && let Ok(report) = Report::parse(name, text)
+        {
+            reports.insert(name.to_owned(), report);
+            if reports.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(reports.into_values().collect())
+}
+
+pub struct Targets {
+    bundled: Vec<Report>,
+    user: Vec<Report>,
+    directory: PathBuf,
+}
+
+impl Targets {
+    pub fn load(config: &Path) -> io::Result<Self> {
+        let directory = config.with_file_name("quad-subdivision-verified-target");
+        let bundled = BUNDLED_TARGETS
+            .iter()
+            .map(|(name, text)| Report::parse(name, text))
+            .collect::<io::Result<_>>()?;
+        let user = read_reports(&directory, usize::MAX)?;
+        Ok(Self {
+            bundled,
+            user,
+            directory,
+        })
+    }
+
+    pub fn approve(&mut self, report: &Report, world: Option<&World>) -> io::Result<()> {
+        let mut report = report.with_world(world)?;
+        if let Some(id) = &report.world_id {
+            report.name = format!("{id}-{}", report.name);
+        }
+        fs::create_dir_all(&self.directory)?;
+        atomic_file(&self.directory.join(&report.name), report.text.as_bytes())?;
+        self.user.retain(|item| item.name != report.name);
+        self.user.push(report);
+        Ok(())
+    }
+
+    pub fn active(&self, world: Option<&World>) -> Vec<&Report> {
+        let bundled = self.bundled.iter().filter(|r| r.for_world(world));
+        let user: Vec<_> = self.user.iter().filter(|r| r.for_world(world)).collect();
+        let mut active: Vec<_> = bundled
+            .filter(|report| {
+                !user
+                    .iter()
+                    .any(|candidate| candidate.key == report.key && candidate.has_manual_size)
+            })
+            .collect();
+        for report in user {
+            if report.has_manual_size || !active.iter().any(|candidate| candidate.key == report.key)
+            {
+                active.push(report);
+            }
+        }
+        active
+    }
+}
+
+pub struct Ipc {
+    root: PathBuf,
+    _lock: File,
+    session: Option<TempDir>,
+    sent_profiles: Vec<u8>,
+}
+
+impl Ipc {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        match fs::DirBuilder::new().mode(0o700).create(root) {
+            Ok(()) => (),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(err) => return Err(err),
+        }
+        let meta = fs::symlink_metadata(root)?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "QS IPC ディレクトリの権限が不正です",
+            ));
+        }
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(root.join("lock"))?;
+        lock.try_lock().map_err(io::Error::from)?;
+        // With the writer lock held, old sessions can only belong to a stopped Manager.
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry.file_name().to_string_lossy().starts_with("session-")
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            _lock: lock,
+            session: None,
+            sent_profiles: Vec::new(),
+        })
+    }
+
+    pub fn reset_session(&mut self) {
+        self.session = None;
+        self.sent_profiles.clear();
+    }
+
+    pub fn publish(
+        &mut self,
+        settings: Settings,
+        targets: &[&Report],
+        hidden: &[Report],
+    ) -> io::Result<()> {
+        if self.session.is_none() {
+            let session = tempfile::Builder::new()
+                .prefix("session-")
+                .tempdir_in(&self.root)?;
+            fs::create_dir(session.path().join("suggestion"))?;
+            self.session = Some(session);
+        }
+        let session = self.session.as_ref().unwrap().path();
+        let mut profiles = Vec::new();
+        for (role, report) in targets.iter().copied().map(|r| (b'V', r)).chain(
+            hidden
+                .iter()
+                .filter(|_| settings.analysis != Analysis::Off)
+                .map(|r| (b'H', r)),
+        ) {
+            profiles.push(role);
+            profiles.extend_from_slice(report.text.as_bytes());
+            profiles.push(0x1e);
+        }
+        if profiles.len() > IPC_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "QS IPC の対象数が上限を超えました",
+            ));
+        }
+        let profile_path = session.join("profiles");
+        if profiles != self.sent_profiles || !profile_path.exists() {
+            atomic_file(&profile_path, &profiles)?;
+            self.sent_profiles = profiles;
+        }
+        let enabled = settings.enabled
+            && (settings.analysis != Analysis::Off || settings.distance && !targets.is_empty());
+        let control = format!(
+            "RSQS1 {} {} {} {}\n",
+            u8::from(enabled),
+            settings.analysis.wire(),
+            u8::from(settings.distance),
+            session.file_name().unwrap().to_string_lossy()
+        );
+        atomic_file(&self.root.join("control"), control.as_bytes())
+    }
+
+    pub fn suggestions(&self) -> io::Result<Vec<Report>> {
+        self.session.as_ref().map_or(Ok(Vec::new()), |session| {
+            read_reports(&session.path().join("suggestion"), MAX_SUGGESTIONS)
+        })
+    }
+}
+
+impl Drop for Ipc {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.root.join("control"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_existing_reports_and_prefers_manually_edited_user_targets() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("config.json");
+        let mut targets = Targets::load(&config)?;
+        assert_eq!(targets.bundled.len(), 9);
+        assert!(targets.active(None).is_empty());
+        let original = targets.bundled[0].clone();
+        let world = World {
+            id: original.world_id.clone().unwrap(),
+            name: Some("テストワールド".into()),
+        };
+        let edited = original.with_manual_sizes("10000", "25")?;
+        assert!(original.with_manual_sizes("NaN", "10").is_err());
+        targets.approve(&edited, Some(&world))?;
+
+        let targets = Targets::load(&config)?;
+        let matches: Vec<_> = targets
+            .active(Some(&world))
+            .into_iter()
+            .filter(|report| report.key == original.key)
+            .collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            field(&matches[0].text, "# Manual split size (m):"),
+            Some("25")
+        );
+        assert_eq!(
+            field(&matches[0].text, "# VRChat World Name:"),
+            Some("テストワールド")
+        );
+        assert!(
+            matches[0]
+                .text
+                .contains(&format!("https://vrchat.com/home/world/{}/info", world.id))
+        );
+        assert!(!config.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn separates_transient_reports_from_approvals_and_disables_unmatched_worlds() -> io::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("ipc");
+        let mut ipc = Ipc::open(&root)?;
+        assert!(Ipc::open(&root).is_err());
+        let targets = Targets::load(&tmp.path().join("config.json"))?;
+        let report = &targets.bundled[0];
+        ipc.publish(Settings::default(), &[], std::slice::from_ref(report))?;
+        assert!(fs::read_to_string(root.join("control"))?.starts_with("RSQS1 0 0 1 "));
+        let path = ipc.session.as_ref().unwrap().path();
+        assert!(fs::read(path.join("profiles"))?.is_empty());
+        fs::write(path.join("suggestion").join(&report.name), &report.text)?;
+        assert_eq!(ipc.suggestions()?, [report.clone()]);
+        assert!(!targets.directory.exists());
+
+        let settings = Settings {
+            analysis: Analysis::Primitive,
+            distance: false,
+            enabled: true,
+        };
+        ipc.publish(settings, &[report], std::slice::from_ref(report))?;
+        assert!(fs::read_to_string(root.join("control"))?.starts_with("RSQS1 1 1 0 "));
+        let profiles = fs::read(ipc.session.as_ref().unwrap().path().join("profiles"))?;
+        let mut records = profiles.split(|byte| *byte == 0x1e);
+        assert_eq!(records.next().unwrap().first(), Some(&b'V'));
+        assert_eq!(records.next().unwrap().first(), Some(&b'H'));
+        ipc.reset_session();
+        assert!(ipc.suggestions()?.is_empty());
+        drop(ipc);
+        assert!(!root.join("control").exists());
+        Ok(())
+    }
+}

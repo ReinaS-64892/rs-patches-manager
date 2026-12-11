@@ -71,3 +71,17 @@ cargo run --locked --no-default-features -- --dfr-settings reset
 ## 開発
 
 `src/world.rs` がログとワールド状態を管理し、`src/gaze.rs` が視線サンプルを書き込みます。AntiWebUI での表示と操作は `src/desktop.rs` と `src/gaze_debug.rs` が担当します。コアのテストは `cargo test --locked --no-default-features` で実行できます。
+
+## DXVK-Quad subdivision
+
+「Quad subdivision を有効にする」で実行中の機能全体を切り替えます。解析は「無効」「Primitive」「Full」から選び、距離分割は別に切り替えます。ワールド固有の承認済み対象は、そのワールドのログを検出したときに送信します。解析が無効で、現在のワールドに分割対象がない間は DXVK の QS 処理も無効になります。
+
+解析で届いた候補は、形状を特定するために一時的に非表示にできます。「承認して保存」を押した候補だけが `config.json` と同じ場所の `quad-subdivision-verified-target/` に DXVK 互換の `.conf` として保存されます。ワールドが分かる場合は、その名前と URL を追記します。同梱の `assets/quad-subdivision/verified-target/` とユーザー側を起動時に読み、同じ対象にユーザー側の手動サイズがあれば、その設定を優先します。
+
+無効中に DXVK は QS 用の頂点データやシェーダー情報を記録しません。すでに作成済みの素材を対象にする場合は、QS を有効にしてからワールドを再読み込みしてください。
+
+### IPC v1
+
+- Manager は `/dev/shm/vrchat_qs/control` を原子的に更新します。1 行は `RSQS1 <enabled:0|1> <analysis:0|1|2> <distance:0|1> <session-id>` です。DXVK は約100 msごとに確認し、更新が3秒途切れると管理セッションを無効にします。
+- 各セッションの `profiles` には `V`（分割対象）または `H`（一時非表示）に続けて既存の Plane analysis report の本文を置き、レコードの末尾にバイト `0x1e` を付けます。DXVK は解析が無効なら `H` を無視します。
+- DXVK は解析中に同じセッションの `suggestion/` に既存形式のレポートを返します。この IPC 領域はメモリ上にあり、Manager がセッション切り替え時に破棄します。Wine/Proton では DXVK が同じ領域を `Z:\dev\shm\vrchat_qs` として開きます。

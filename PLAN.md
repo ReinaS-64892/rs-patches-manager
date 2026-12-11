@@ -32,6 +32,9 @@ DXVK-DFR と DXVK-quad-subdivision をまとめて導入し、ゲームを起動
 
 ## 4. DXVK-quad-subdivision とデバッグ
 
+- [x] 実行時の有効化、解析モード、距離分割、対象・一時非表示、候補の往復 IPC を追加する。
+- [x] Manager が同梱レポートとユーザー承認済みレポートを読み、既存の .conf 形式で承認した対象だけを保存する。
+
 - `quad-subdivision:QUAD_SUBDIVISION.md` にある `d3d11.quadSubdivision` と `d3d11.quadSubdivisionAnalyze` を起点に、実行時の分割・解析モードを制御する。キャプチャとデバッグ非表示も UI から操作できるようにする。
 - `DXVK_QUAD_ANALYSIS_PATH` 配下の `suggestion`、`verified-target`、`verified-untarget`、`debug-hide` の動作を維持する。承認済みプロファイルをワールド ID ごとに保存し、ワールド移動時は前のワールドの承認・非表示状態を解除してから切り替える。
 - 対象なし、ログ欠落、読み込み中、DXVK の切断を試し、ワールド未確定時はワールド固有の設定を適用しない。

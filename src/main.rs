@@ -12,6 +12,8 @@ mod desktop;
 mod dfr_panel;
 #[cfg(feature = "desktop")]
 mod gaze_debug;
+#[cfg(feature = "desktop")]
+mod quad_panel;
 
 const USAGE: &str = "使い方: rs-patches-manager [--once] [--log-file PATH | --log-dir PATH]\n\
             rs-patches-manager --gaze-shm\n\

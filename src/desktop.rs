@@ -6,7 +6,7 @@ use anti_webui::core::channel::ui_channel;
 use anti_webui::prelude::*;
 use rs_patches_manager::world::{LogSource, WorldMonitor, WorldStatus};
 
-use crate::{dfr_panel, gaze_debug};
+use crate::{dfr_panel, gaze_debug, quad_panel};
 
 pub fn run(source: LogSource) -> Result<(), Box<dyn std::error::Error>> {
     App::new()
@@ -19,6 +19,7 @@ pub fn run(source: LogSource) -> Result<(), Box<dyn std::error::Error>> {
 fn main_view(source: LogSource) -> Div {
     let dfr = dfr_panel::State::new();
     let gaze = gaze_debug::State::new();
+    let (quad, quad_world) = quad_panel::panel();
     div()
         .size_full()
         .overflow_y_scroll()
@@ -27,12 +28,13 @@ fn main_view(source: LogSource) -> Div {
         .p(24.0_f32)
         .gap(24.0_f32)
         .dyn_style(|s| s.bg(theme().surface_muted).text_color(theme().text))
-        .child(world_view(source))
+        .child(world_view(source, quad_world))
         .child(dfr_panel::panel(dfr))
         .child(gaze_debug::panel(gaze))
+        .child(quad)
 }
 
-fn world_view(source: LogSource) -> Div {
+fn world_view(source: LogSource, quad: mpsc::Sender<quad_panel::Command>) -> Div {
     let status = signal(None);
     let update = ui_channel(move |snapshot| status.set(Some(snapshot)));
     let (stop, wait) = mpsc::channel::<()>();
@@ -45,6 +47,11 @@ fn world_view(source: LogSource) -> Div {
             loop {
                 let snapshot = monitor.poll().map_err(|error| error.to_string());
                 if last.as_ref() != Some(&snapshot) {
+                    let world = match &snapshot {
+                        Ok(WorldStatus::InWorld(world)) => Some(world.clone()),
+                        _ => None,
+                    };
+                    let _ = quad.send(quad_panel::Command::World(world));
                     update.send(snapshot.clone());
                     last = Some(snapshot);
                 }
