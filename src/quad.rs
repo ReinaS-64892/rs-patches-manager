@@ -187,9 +187,11 @@ impl Report {
     }
 
     pub fn for_world(&self, world: Option<&World>) -> bool {
-        self.world_id
-            .as_deref()
-            .is_none_or(|id| world.is_some_and(|w| w.id == id))
+        self.world_id.is_none() || self.matches_world(world)
+    }
+
+    pub fn matches_world(&self, world: Option<&World>) -> bool {
+        world.is_some_and(|world| self.world_id.as_deref() == Some(world.id.as_str()))
     }
 
     fn with_world(&self, world: Option<&World>) -> io::Result<Self> {

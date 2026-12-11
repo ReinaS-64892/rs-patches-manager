@@ -148,6 +148,9 @@ pub fn panel() -> (Div, Sender<Command>) {
                 };
                 let mut approved_rows: Vec<_> = targets
                     .approved()
+                    .filter(|(source, report)| {
+                        *source == ApprovalSource::User || report.matches_world(world.as_ref())
+                    })
                     .map(|(source, report)| {
                         let current_world = report.for_world(world.as_ref());
                         ApprovedRow {
