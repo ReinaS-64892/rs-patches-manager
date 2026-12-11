@@ -26,7 +26,7 @@ DXVK-DFR と DXVK-quad-subdivision をまとめて導入し、ゲームを起動
 
 - `dfr:src/dxvk/dxvk_gaze_vrs.cpp` の `DXVK_GAZE_VRS` を起点に、実行時の有効化、利用可能な Vulkan 機能、視線入力の状態を IPC と UI に反映する。
 - OpenXR の視線取得と現在のヘッドセットやランタイムでのセッション共存を検証する。既存の OpenXR ブリッジが供給する左右眼の座標と照合し、無効サンプル、トラッキング復帰、セッション終了を処理する。
-- [x] `/dev/shm/vrchat_dfr_gaze` の書き込み側を `dfr:src/dxvk/dxvk_gaze_shm.h` の ABI v1 (`GAZ2`、64 バイト、リトルエンディアン) に合わせた。排他ロックで同時書き込みを防ぎ、無効サンプルを定期送信するモードと左右の座標を手動入力するデバッグ UI を追加した。
+- [x] `/dev/shm/vrchat_dfr_gaze` の書き込み側を `dfr:src/dxvk/dxvk_gaze_shm.h` の ABI v1 (`GAZ2`、64 バイト、リトルエンディアン) に合わせた。排他ロックで同時書き込みを防ぎ、通常画面のワールド情報と並べて視線デバッグを表示する。手動送信をオンにするまでは無効サンプルを送る。
 
 ## 4. DXVK-quad-subdivision とデバッグ
 

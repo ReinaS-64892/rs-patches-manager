@@ -11,24 +11,17 @@ mod desktop;
 mod gaze_debug;
 
 const USAGE: &str = "使い方: rs-patches-manager [--once] [--log-file PATH | --log-dir PATH]\n\
-            rs-patches-manager --gaze-shm | --gaze-debug\n\
+            rs-patches-manager --gaze-shm\n\
     --once      ログ上のワールドを端末に表示して終了\n\
     --log-file  指定したログファイルを読む\n\
     --log-dir   指定したフォルダーの最新ログを読む\n\
-    --gaze-shm    無効な視線サンプルを共有メモリに定期送信する\n\
-    --gaze-debug  視線座標を手動で指定するウィンドウを開く";
+    --gaze-shm   無効な視線サンプルを共有メモリに定期送信する";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1).peekable();
-    if let Some(mode) = args.next_if(|arg| arg == "--gaze-shm" || arg == "--gaze-debug") {
+    if args.next_if_eq("--gaze-shm").is_some() {
         if let Some(arg) = args.next() {
             return Err(invalid(&arg).into());
-        }
-        if mode == "--gaze-debug" {
-            #[cfg(feature = "desktop")]
-            return gaze_debug::run(open_gaze_writer()?);
-            #[cfg(not(feature = "desktop"))]
-            return Err(io::Error::other("--gaze-debug には desktop 機能が必要です").into());
         }
         return run_gaze_writer();
     }

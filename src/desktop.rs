@@ -6,12 +6,28 @@ use anti_webui::core::channel::ui_channel;
 use anti_webui::prelude::*;
 use rs_patches_manager::world::{LogSource, WorldMonitor, WorldStatus};
 
+use crate::gaze_debug;
+
 pub fn run(source: LogSource) -> Result<(), Box<dyn std::error::Error>> {
     App::new()
         .title("RS Patches Manager")
         .app_id("rs-patches-manager")
-        .size(620, 290)
-        .run(move || world_view(source))
+        .size(620, 650)
+        .run(move || main_view(source))
+}
+
+fn main_view(source: LogSource) -> Div {
+    let gaze = gaze_debug::State::new();
+    div()
+        .size_full()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .p(24.0_f32)
+        .gap(24.0_f32)
+        .dyn_style(|s| s.bg(theme().surface_muted).text_color(theme().text))
+        .child(world_view(source))
+        .child(gaze_debug::panel(gaze))
 }
 
 fn world_view(source: LogSource) -> Div {
@@ -41,13 +57,9 @@ fn world_view(source: LogSource) -> Div {
     }
 
     div()
-        .size_full()
-        .overflow_y_scroll()
         .flex()
         .flex_col()
-        .p(24.0_f32)
         .gap(16.0_f32)
-        .dyn_style(|s| s.bg(theme().surface_muted).text_color(theme().text))
         .child(heading("VRChat のワールド"))
         .child(
             card()
