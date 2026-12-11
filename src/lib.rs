@@ -1,3 +1,6 @@
 pub mod dfr_settings;
 pub mod gaze;
 pub mod world;
+
+#[cfg(feature = "desktop")]
+pub mod eye_tracking;

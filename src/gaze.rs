@@ -28,6 +28,44 @@ pub enum GazeSample {
     },
 }
 
+pub type EyePositions = [[f32; 2]; 2];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GazeInput {
+    Unset,
+    Manual(EyePositions),
+    EyeTracking(EyePositions),
+}
+
+impl GazeInput {
+    pub fn select(manual: Option<EyePositions>, tracked: Option<EyePositions>) -> Self {
+        if let Some(eyes) = manual {
+            Self::Manual(eyes)
+        } else if let Some(eyes) = tracked {
+            Self::EyeTracking(eyes)
+        } else {
+            Self::Unset
+        }
+    }
+
+    pub fn positions(self) -> Option<EyePositions> {
+        match self {
+            Self::Unset => None,
+            Self::Manual(eyes) | Self::EyeTracking(eyes) => Some(eyes),
+        }
+    }
+
+    pub fn sample(self) -> GazeSample {
+        match self.positions() {
+            Some([[ul, vl], [ur, vr]]) => GazeSample::Tracked {
+                u: [ul, ur],
+                v: [vl, vr],
+            },
+            None => GazeSample::Unavailable,
+        }
+    }
+}
+
 pub struct GazeWriter {
     mapping: MmapMut,
     // Drop the mapping before releasing the exclusive file lock.
@@ -160,6 +198,27 @@ fn atomic_words(mapping: &mut MmapMut) -> &[AtomicU32; WORDS] {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn selects_manual_input_then_tracking_then_unavailable() {
+        let manual = [[0.1, 0.2], [0.3, 0.4]];
+        let tracked = [[0.4, 0.5], [0.6, 0.7]];
+        assert_eq!(
+            GazeInput::select(Some(manual), Some(tracked)).sample(),
+            GazeSample::Tracked {
+                u: [0.1, 0.3],
+                v: [0.2, 0.4]
+            }
+        );
+        assert_eq!(
+            GazeInput::select(None, Some(tracked)),
+            GazeInput::EyeTracking(tracked)
+        );
+        assert_eq!(
+            GazeInput::select(None, None).sample(),
+            GazeSample::Unavailable
+        );
+    }
 
     fn packet(path: &Path) -> io::Result<[u32; 16]> {
         let bytes: [u8; 64] = fs::read(path)?.try_into().expect("ABI v1 packet size");

@@ -5,12 +5,13 @@ edition = "2024"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:anti-webui"]
+desktop = ["dep:anti-webui", "dep:openxr"]
 
 [dependencies]
 anti-webui = { git = "https://github.com/bea4dev/AntiWebUI", rev = "67d3d5e7f11ed398680ccdfa76c8ab78c0aeff7b", default-features = false, features = ["wayland", "x11"], optional = true }
 libc = "0.2"
 memmap2 = "0.9"
+openxr = { version = "0.22", optional = true }
 steamlocate = "2.1.1"
 vrchat-output-log = "0.1.0"
 

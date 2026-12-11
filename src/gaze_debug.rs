@@ -4,13 +4,15 @@ use std::time::Duration;
 
 use anti_webui::core::channel::ui_channel;
 use anti_webui::prelude::*;
-use rs_patches_manager::gaze::{GazeSample, GazeWriter, HEARTBEAT_INTERVAL};
+use rs_patches_manager::eye_tracking::EyeTracker;
+use rs_patches_manager::gaze::{EyePositions, GazeInput, GazeWriter, HEARTBEAT_INTERVAL};
 
 pub struct State {
     connection: Signal<Option<Result<(), String>>>,
     enabled: Signal<bool>,
     synchronized: Signal<bool>,
-    eyes: Signal<[[f32; 2]; 2]>,
+    eyes: Signal<EyePositions>,
+    input: Signal<GazeInput>,
 }
 
 const CENTER: [f32; 2] = [0.5, 0.5];
@@ -22,22 +24,14 @@ impl State {
         let enabled = signal(false);
         let synchronized = signal(false);
         let eyes = signal([CENTER; 2]);
-        let send = start_writer(connection);
+        let input = signal(GazeInput::Unset);
+        let send = start_writer(connection, input);
 
         effect(move || {
             if !matches!(connection.get(), Some(Ok(()))) {
                 return;
             }
-            let sample = if enabled.get() {
-                let [[left_u, left_v], [right_u, right_v]] = eyes.get();
-                GazeSample::Tracked {
-                    u: [left_u, right_u],
-                    v: [left_v, right_v],
-                }
-            } else {
-                GazeSample::Unavailable
-            };
-            let _ = send.send(Some(sample));
+            let _ = send.send(Command::Manual(enabled.get().then(|| eyes.get())));
         });
 
         Self {
@@ -45,14 +39,22 @@ impl State {
             enabled,
             synchronized,
             eyes,
+            input,
         }
     }
 }
 
+enum Command {
+    Manual(Option<EyePositions>),
+    Stop,
+}
+
 fn start_writer(
     connection: Signal<Option<Result<(), String>>>,
-) -> mpsc::Sender<Option<GazeSample>> {
+    input: Signal<GazeInput>,
+) -> mpsc::Sender<Command> {
     let update = ui_channel(move |result| connection.set(Some(result)));
+    let update_input = ui_channel(move |value| input.set(value));
     let (send, receive) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("gaze-debug".into())
@@ -70,26 +72,36 @@ fn start_writer(
                     }
                 }
                 match receive.recv_timeout(Duration::from_secs(1)) {
-                    Ok(None) | Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                     _ => {}
                 }
             };
             update.send(Ok(()));
-            let mut sample = GazeSample::Unavailable;
+            let tracking = EyeTracker::start()
+                .map_err(|error| eprintln!("OpenXR eye tracking: {error}"))
+                .ok();
+            let mut manual = None;
+            let mut previous = GazeInput::Unset;
             loop {
                 match receive.recv_timeout(HEARTBEAT_INTERVAL) {
-                    Ok(Some(value)) => sample = value,
+                    Ok(Command::Manual(value)) => manual = value,
                     Err(RecvTimeoutError::Timeout) => {}
-                    Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 }
-                writer.publish(sample);
+                let value =
+                    GazeInput::select(manual, tracking.as_ref().and_then(EyeTracker::positions));
+                writer.publish(value.sample());
+                if value != previous {
+                    update_input.send(value);
+                    previous = value;
+                }
             }
         });
     match worker {
         Ok(worker) => {
             let stop = send.clone();
             on_cleanup(move || {
-                let _ = stop.send(None);
+                let _ = stop.send(Command::Stop);
                 let _ = worker.join();
             });
         }
@@ -105,7 +117,15 @@ pub fn panel(state: State) -> Div {
         enabled,
         synchronized,
         eyes,
+        input,
     } = state;
+    let displayed = move || {
+        if enabled.get() {
+            Some(eyes.get())
+        } else {
+            input.get().positions()
+        }
+    };
     let sync_toggle = Binding::new(
         move || synchronized.get(),
         move |sync| {
@@ -117,7 +137,7 @@ pub fn panel(state: State) -> Div {
     );
     let eye = |index| {
         Binding::new(
-            move || eyes.get()[index],
+            move || displayed().map_or(CENTER, |positions| positions[index]),
             move |point| {
                 let sync = synchronized.get_untracked();
                 eyes.update(|positions| {
@@ -143,6 +163,11 @@ pub fn panel(state: State) -> Div {
             })
             .dyn_style(|s| s.text_color(theme().text_muted)),
         )
+        .child(text(move || match input.get() {
+            GazeInput::Unset => "入力元: 未設定",
+            GazeInput::Manual(_) => "入力元: 手動設定",
+            GazeInput::EyeTracking(_) => "入力元: アイトラッキング",
+        }))
         .child(
             div()
                 .flex()
@@ -152,24 +177,36 @@ pub fn panel(state: State) -> Div {
                     checkbox(enabled, "手動視線を送信する")
                         .disabled(move || !matches!(connection.get(), Some(Ok(())))),
                 )
-                .child(checkbox(sync_toggle, "左右の目を同期する")),
+                .child(
+                    checkbox(sync_toggle, "左右の目を同期する").disabled(move || !enabled.get()),
+                ),
         )
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap(14.0_f32)
-                .child(eye_panel("左目", eye(0)))
-                .child(eye_panel("右目", eye(1))),
+                .child(eye_panel("左目", eye(0), enabled, move || {
+                    displayed().is_some()
+                }))
+                .child(eye_panel("右目", eye(1), enabled, move || {
+                    displayed().is_some()
+                })),
         )
         .child(
             button("両目を中央に戻す")
                 .self_start()
+                .disabled(move || !enabled.get())
                 .on_click(move |_| eyes.set([CENTER; 2])),
         )
 }
 
-fn eye_panel(name: &'static str, position: Binding<[f32; 2]>) -> Div {
+fn eye_panel(
+    name: &'static str,
+    position: Binding<[f32; 2]>,
+    manual: Signal<bool>,
+    visible: impl Fn() -> bool + Copy + 'static,
+) -> Div {
     let before_drag = signal(CENTER);
     card()
         .gap(8.0_f32)
@@ -187,9 +224,16 @@ fn eye_panel(name: &'static str, position: Binding<[f32; 2]>) -> Div {
                         .focus_visible(|s| s.border_color(t.focus_ring))
                         .into()
                 })
-                .cursor(CursorIcon::Crosshair)
+                .dyn_style(move |s| {
+                    s.cursor(if manual.get() {
+                        CursorIcon::Crosshair
+                    } else {
+                        CursorIcon::Default
+                    })
+                })
                 .select_none()
                 .focusable()
+                .disabled(move || !manual.get())
                 .access(move |a| a.label(format!("{name}の視線位置")))
                 .grab_threshold(0.0)
                 .on_grab(move |g| {
@@ -253,12 +297,16 @@ fn eye_panel(name: &'static str, position: Binding<[f32; 2]>) -> Div {
                                     s.left(pct(u * 100.0))
                                         .top(pct(v * 100.0))
                                         .bg(theme().accent)
+                                        .opacity(if visible() { 1.0_f32 } else { 0.0 })
                                 }),
                         ),
                 ),
         )
         .child(
             text(move || {
+                if !visible() {
+                    return "X —  Y —".into();
+                }
                 let [u, v] = position.get();
                 format!("X {u:.2}  Y {v:.2}")
             })
