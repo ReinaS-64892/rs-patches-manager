@@ -1,6 +1,6 @@
 # RS Patches Manager
 
-DXVK-DFR と DXVK-quad-subdivision をまとめて扱うための Linux 向けツールです。現在は VRChat の最新ログを監視し、ログ上で参加しているワールドの名前と ID を表示します。パッチの統合と実行時制御は [実装計画](PLAN.md) を参照してください。
+DXVK-DFR と DXVK-quad-subdivision をまとめて扱うための Linux 向けツールです。現在は VRChat のワールド表示と DXVK-DFR 向けの視線共有メモリの送信に対応しています。今後のパッチ統合と実行時制御は [実装計画](PLAN.md) を参照してください。
 
 ## 起動
 
@@ -16,6 +16,20 @@ cargo run --locked --no-default-features -- --once --log-file /path/to/output_lo
 
 クラッシュなどで終了イベントが記録されない場合、ログ上には最後に参加したワールドが残ることがあります。表示はログに基づきます。
 
+## DFR の視線共有メモリ
+
+`/dev/shm/vrchat_dfr_gaze` に DXVK-DFR の ABI v1 (`GAZ2`) でサンプルを送信できます。
+
+```sh
+cargo run --locked --no-default-features -- --gaze-shm
+cargo run --locked -- --gaze-debug
+```
+
+- `--gaze-shm` は無効サンプルを 20 ms 間隔で送信します。
+- `--gaze-debug` は別ウィンドウを開き、「手動視線を送信する」をオンにすると左右の座標を指定できます。座標は 0〜1 で、左上が `(0, 0)`、中央が `(0.5, 0.5)` です。
+
+2 つのモードは同じファイルを使うため、片方ずつ起動してください。描画への反映を確認するには、パッチ適用済みの DXVK で DFR を有効にしたゲームを起動します。
+
 ## 開発
 
-`src/world.rs` がログ探索とワールド状態を管理し、`src/desktop.rs` が AntiWebUI でその状態を表示します。ログ監視のテストは `cargo test --locked --no-default-features` で実行できます。
+`src/world.rs` がログとワールド状態を管理し、`src/gaze.rs` が視線サンプルを書き込みます。AntiWebUI での表示と操作は `src/desktop.rs` と `src/gaze_debug.rs` が担当します。コアのテストは `cargo test --locked --no-default-features` で実行できます。

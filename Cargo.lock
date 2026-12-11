@@ -1511,6 +1511,8 @@ name = "rs-patches-manager"
 version = "0.1.0"
 dependencies = [
  "anti-webui",
+ "libc",
+ "memmap2",
  "steamlocate",
  "tempfile",
  "vrchat-output-log",
