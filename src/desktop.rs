@@ -12,7 +12,7 @@ pub fn run(source: LogSource) -> Result<(), Box<dyn std::error::Error>> {
     App::new()
         .title("RS Patches Manager")
         .app_id("rs-patches-manager")
-        .size(620, 650)
+        .size(620, 680)
         .run(move || main_view(source))
 }
 

@@ -9,20 +9,19 @@ use rs_patches_manager::gaze::{GazeSample, GazeWriter, HEARTBEAT_INTERVAL};
 pub struct State {
     connection: Signal<Option<Result<(), String>>>,
     enabled: Signal<bool>,
-    left_u: Signal<f32>,
-    left_v: Signal<f32>,
-    right_u: Signal<f32>,
-    right_v: Signal<f32>,
+    synchronized: Signal<bool>,
+    eyes: Signal<[[f32; 2]; 2]>,
 }
+
+const CENTER: [f32; 2] = [0.5, 0.5];
+const MARKER_RADIUS: f32 = 8.0;
 
 impl State {
     pub fn new() -> Self {
         let connection = signal(None);
         let enabled = signal(false);
-        let left_u = signal(0.5_f32);
-        let left_v = signal(0.5_f32);
-        let right_u = signal(0.5_f32);
-        let right_v = signal(0.5_f32);
+        let synchronized = signal(false);
+        let eyes = signal([CENTER; 2]);
         let send = start_writer(connection);
 
         effect(move || {
@@ -30,9 +29,10 @@ impl State {
                 return;
             }
             let sample = if enabled.get() {
+                let [[left_u, left_v], [right_u, right_v]] = eyes.get();
                 GazeSample::Tracked {
-                    u: [left_u.get(), right_u.get()],
-                    v: [left_v.get(), right_v.get()],
+                    u: [left_u, right_u],
+                    v: [left_v, right_v],
                 }
             } else {
                 GazeSample::Unavailable
@@ -43,10 +43,8 @@ impl State {
         Self {
             connection,
             enabled,
-            left_u,
-            left_v,
-            right_u,
-            right_v,
+            synchronized,
+            eyes,
         }
     }
 }
@@ -105,11 +103,33 @@ pub fn panel(state: State) -> Div {
     let State {
         connection,
         enabled,
-        left_u,
-        left_v,
-        right_u,
-        right_v,
+        synchronized,
+        eyes,
     } = state;
+    let sync_toggle = Binding::new(
+        move || synchronized.get(),
+        move |sync| {
+            if sync {
+                eyes.update(|positions| positions[1] = positions[0]);
+            }
+            synchronized.set(sync);
+        },
+    );
+    let eye = |index| {
+        Binding::new(
+            move || eyes.get()[index],
+            move |point| {
+                let sync = synchronized.get_untracked();
+                eyes.update(|positions| {
+                    if sync {
+                        *positions = [point; 2];
+                    } else {
+                        positions[index] = point;
+                    }
+                });
+            },
+        )
+    };
     div()
         .flex()
         .flex_col()
@@ -124,32 +144,124 @@ pub fn panel(state: State) -> Div {
             .dyn_style(|s| s.text_color(theme().text_muted)),
         )
         .child(
-            checkbox(enabled, "手動視線を送信する")
-                .disabled(move || !matches!(connection.get(), Some(Ok(())))),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(16.0_f32)
+                .child(
+                    checkbox(enabled, "手動視線を送信する")
+                        .disabled(move || !matches!(connection.get(), Some(Ok(())))),
+                )
+                .child(checkbox(sync_toggle, "左右の目を同期する")),
         )
-        .child(eye_panel("左目", left_u, left_v))
-        .child(eye_panel("右目", right_u, right_v))
-        .child(button("両目を中央に戻す").self_start().on_click(move |_| {
-            for axis in [left_u, left_v, right_u, right_v] {
-                axis.set(0.5);
-            }
-        }))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(14.0_f32)
+                .child(eye_panel("左目", eye(0)))
+                .child(eye_panel("右目", eye(1))),
+        )
+        .child(
+            button("両目を中央に戻す")
+                .self_start()
+                .on_click(move |_| eyes.set([CENTER; 2])),
+        )
 }
 
-fn eye_panel(name: &'static str, u: Signal<f32>, v: Signal<f32>) -> Div {
+fn eye_panel(name: &'static str, position: Binding<[f32; 2]>) -> Div {
+    let before_drag = signal(CENTER);
     card()
         .gap(8.0_f32)
         .child(label(name))
-        .child(axis_row("横 (左 = 0)", u))
-        .child(axis_row("縦 (上 = 0)", v))
-}
-
-fn axis_row(name: &'static str, value: Signal<f32>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(12.0_f32)
-        .child(text(name).w(94.0_f32))
-        .child(slider(value, 0.0, 1.0).flex_1())
-        .child(text(move || format!("{:.2}", value.get())).w(36.0_f32))
+        .child(
+            div()
+                .size(180.0_f32)
+                .flex_none()
+                .relative()
+                .rounded(8.0_f32)
+                .border(1.0_f32)
+                .sheet(|| {
+                    let t = theme();
+                    Sheet::new(|s| s.bg(t.surface_muted).border_color(t.border))
+                        .focus_visible(|s| s.border_color(t.focus_ring))
+                        .into()
+                })
+                .cursor(CursorIcon::Crosshair)
+                .select_none()
+                .focusable()
+                .access(move |a| a.label(format!("{name}の視線位置")))
+                .grab_threshold(0.0)
+                .on_grab(move |g| {
+                    match g.phase {
+                        GrabPhase::Start => before_drag.set(position.get_untracked()),
+                        GrabPhase::Move => {}
+                        GrabPhase::End => return,
+                        GrabPhase::Cancel => {
+                            position.set(before_drag.get_untracked());
+                            return;
+                        }
+                    }
+                    let inset = MARKER_RADIUS * window_scale().as_f64() as f32;
+                    let u = (g.local.x - inset) / (g.rect.width as f32 - 2.0 * inset).max(1.0);
+                    let v = (g.local.y - inset) / (g.rect.height as f32 - 2.0 * inset).max(1.0);
+                    position.set([u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]);
+                })
+                .on_key_down(move |e| {
+                    let [u, v] = position.get_untracked();
+                    let next = match e.key {
+                        Key::Named(NamedKey::ArrowLeft) => [u - 0.05, v],
+                        Key::Named(NamedKey::ArrowRight) => [u + 0.05, v],
+                        Key::Named(NamedKey::ArrowUp) => [u, v - 0.05],
+                        Key::Named(NamedKey::ArrowDown) => [u, v + 0.05],
+                        _ => return,
+                    };
+                    e.prevent_default();
+                    position.set(next.map(|axis| axis.clamp(0.0, 1.0)));
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top(pct(50.0))
+                        .w_full()
+                        .h(1.0_f32)
+                        .pointer_events_none()
+                        .dyn_style(|s| s.bg(theme().border)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(pct(50.0))
+                        .h_full()
+                        .w(1.0_f32)
+                        .pointer_events_none()
+                        .dyn_style(|s| s.bg(theme().border)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset(MARKER_RADIUS)
+                        .pointer_events_none()
+                        .child(
+                            div()
+                                .absolute()
+                                .size(2.0 * MARKER_RADIUS)
+                                .rounded(MARKER_RADIUS)
+                                .translate(-MARKER_RADIUS, -MARKER_RADIUS)
+                                .dyn_style(move |s| {
+                                    let [u, v] = position.get();
+                                    s.left(pct(u * 100.0))
+                                        .top(pct(v * 100.0))
+                                        .bg(theme().accent)
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            text(move || {
+                let [u, v] = position.get();
+                format!("X {u:.2}  Y {v:.2}")
+            })
+            .dyn_style(|s| s.text_color(theme().text_muted)),
+        )
 }
