@@ -43,6 +43,55 @@ pub fn path() -> PathBuf {
         .unwrap_or_else(|| "/dev/shm/vrchat_dfr_settings".into())
 }
 
+#[derive(Clone, Copy)]
+pub struct ManagerSettings {
+    pub enabled: bool,
+    pub format: u32,
+    pub flip_y: bool,
+    pub full_area: f32,
+    pub mid_area: f32,
+    pub debug: bool,
+    pub dot: bool,
+    pub dot_radius: u32,
+}
+
+impl Default for ManagerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            format: 97,
+            flip_y: true,
+            full_area: 10.0,
+            mid_area: 15.0,
+            debug: true,
+            dot: true,
+            dot_radius: 8,
+        }
+    }
+}
+
+impl ManagerSettings {
+    pub fn publish(self, path: &Path) -> io::Result<()> {
+        if self.full_area > self.mid_area {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "高解像度の範囲は、中解像度までの範囲以下にしてください",
+            ));
+        }
+        let values = [
+            format!("enabled={}", u8::from(self.enabled)),
+            format!("format={}", self.format),
+            format!("flip-y={}", u8::from(self.flip_y)),
+            format!("full-area={}", self.full_area),
+            format!("mid-area={}", self.mid_area),
+            format!("debug={}", u8::from(self.debug)),
+            format!("dot={}", u8::from(self.dot)),
+            format!("dot-radius={}", self.dot_radius),
+        ];
+        write(path, &values.each_ref().map(String::as_str))
+    }
+}
+
 #[derive(Default)]
 struct Settings {
     mask: u32,
@@ -241,6 +290,36 @@ fn parse_value(key: &str, value: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_startup_overrides_rendering_settings_without_resetting_other_keys() -> io::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings");
+        write(
+            &path,
+            &["enabled=off", "format=44", "fake=grid", "full-area=80"],
+        )?;
+        ManagerSettings::default().publish(&path)?;
+        let bytes = std::fs::read(path)?;
+        let word = |i: usize| u32::from_le_bytes(bytes[i * 4..][..4].try_into().unwrap());
+        let expected = [
+            (0, 1),
+            (3, 10.0_f32.to_bits()),
+            (4, 15.0_f32.to_bits()),
+            (7, 1),
+            (8, 1),
+            (9, 8),
+            (11, 97),
+            (14, 5),
+            (15, 1),
+        ];
+        for (bit, value) in expected {
+            assert_ne!(word(4) & (1 << bit), 0);
+            assert_eq!(word(5 + bit), value, "IPC field {bit}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn updates_individual_overrides_and_preserves_the_last_good_packet() -> io::Result<()> {

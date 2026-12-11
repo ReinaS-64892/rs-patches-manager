@@ -17,6 +17,7 @@ pub fn run(source: LogSource) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main_view(source: LogSource) -> Div {
+    let dfr = dfr_panel::State::new();
     let gaze = gaze_debug::State::new();
     div()
         .size_full()
@@ -27,7 +28,7 @@ fn main_view(source: LogSource) -> Div {
         .gap(24.0_f32)
         .dyn_style(|s| s.bg(theme().surface_muted).text_color(theme().text))
         .child(world_view(source))
-        .child(dfr_panel::panel())
+        .child(dfr_panel::panel(dfr))
         .child(gaze_debug::panel(gaze))
 }
 
