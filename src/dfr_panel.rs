@@ -157,6 +157,8 @@ pub fn panel(state: State) -> Div {
                         .gap(12.0_f32)
                         .disabled(move || !state.override_environment.get())
                         .child(checkbox(state.enabled, "DFR を有効にする"))
+                        .child(range_field("高解像度の範囲 (%)", state, true))
+                        .child(range_field("中解像度までの範囲 (%)", state, false))
                         .child(
                             div()
                                 .flex()
@@ -167,8 +169,6 @@ pub fn panel(state: State) -> Div {
                                 .child(text_field(state.format).w(100.0_f32))
                                 .child(checkbox(state.flip_y, "視線を上下反転する")),
                         )
-                        .child(range_field("高解像度の範囲 (%)", state, true))
-                        .child(range_field("中解像度までの範囲 (%)", state, false))
                         .child(
                             div()
                                 .flex()

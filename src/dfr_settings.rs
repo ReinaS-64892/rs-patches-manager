@@ -63,8 +63,8 @@ impl Default for ManagerSettings {
             flip_y: true,
             full_area: 10.0,
             mid_area: 15.0,
-            debug: true,
-            dot: true,
+            debug: false,
+            dot: false,
             dot_radius: 8,
         }
     }
@@ -298,7 +298,14 @@ mod tests {
         let path = directory.path().join("settings");
         write(
             &path,
-            &["enabled=off", "format=44", "fake=grid", "full-area=80"],
+            &[
+                "enabled=off",
+                "format=44",
+                "fake=grid",
+                "full-area=80",
+                "debug=on",
+                "dot=on",
+            ],
         )?;
         ManagerSettings::default().publish(&path)?;
         let bytes = std::fs::read(path)?;
@@ -307,8 +314,8 @@ mod tests {
             (0, 1),
             (3, 10.0_f32.to_bits()),
             (4, 15.0_f32.to_bits()),
-            (7, 1),
-            (8, 1),
+            (7, 0),
+            (8, 0),
             (9, 8),
             (11, 97),
             (14, 5),
