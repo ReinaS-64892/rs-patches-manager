@@ -16,6 +16,7 @@ pub enum Command {
     World(Option<World>),
     Settings(Settings),
     SetHidden(String, bool),
+    Exclude(String),
     Batch(u64, BatchAction),
     HideApproved(u64, ApprovalSource, String),
     Approve(String),
@@ -61,6 +62,15 @@ fn toggle_hide(hidden: &mut BTreeMap<String, Report>, report: &Report) {
     if hidden.remove(report.draw_key()).is_none() {
         hidden.insert(report.draw_key().to_owned(), report.clone());
     }
+}
+
+fn exclude_candidate(
+    excluded: &mut BTreeSet<String>,
+    hidden: &mut BTreeMap<String, Report>,
+    report: &Report,
+) {
+    excluded.insert(report.name.clone());
+    hidden.remove(report.draw_key());
 }
 
 pub fn panel() -> (Div, Sender<Command>) {
@@ -109,6 +119,13 @@ pub fn panel() -> (Div, Sender<Command>) {
                             }
                         }
                     }
+                    Ok(Command::Exclude(key)) => {
+                        if analysis_status.is_active()
+                            && let Some(report) = suggestions.get(&key)
+                        {
+                            exclude_candidate(&mut excluded, &mut hidden, report);
+                        }
+                    }
                     Ok(Command::Batch(row_generation, action)) => {
                         if row_generation == generation && analysis_status.is_active() {
                             match action {
@@ -118,8 +135,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                                         .filter(|report| hidden.contains_key(report.draw_key()))
                                         .collect();
                                     for report in hidden_candidates {
-                                        excluded.insert(report.name.clone());
-                                        hidden.remove(report.draw_key());
+                                        exclude_candidate(&mut excluded, &mut hidden, report);
                                     }
                                 }
                                 BatchAction::HideAll => {
@@ -424,8 +440,9 @@ const APPROVE_WIDTH: f32 = 110.0;
 const HASH_WIDTH: f32 = 176.0;
 const SIZE_WIDTH: f32 = 104.0;
 const SHAPE_WIDTH: f32 = 112.0;
+const EXCLUDE_WIDTH: f32 = 84.0;
 const GRID_MIN_WIDTH: f32 =
-    HIDE_WIDTH + APPROVE_WIDTH + HASH_WIDTH + SIZE_WIDTH + SHAPE_WIDTH + 40.0;
+    HIDE_WIDTH + APPROVE_WIDTH + SIZE_WIDTH + SHAPE_WIDTH + HASH_WIDTH + EXCLUDE_WIDTH + 46.0;
 
 fn grid_row() -> Div {
     div()
@@ -450,9 +467,11 @@ fn candidate_grid(
         move |(id, report, _)| {
             let hide = send.clone();
             let approve = send.clone();
+            let exclude = send.clone();
             let checked_id = id.clone();
             let hide_id = id.clone();
             let approve_id = id.clone();
+            let exclude_id = id.clone();
             let marked_id = id.clone();
             let checked = Binding::new(
                 move || {
@@ -483,14 +502,6 @@ fn candidate_grid(
                     let _ = approve.send(Command::Approve(approve_id.clone()));
                 }))
                 .child(
-                    button(report.short_hashes())
-                        .flex_1()
-                        .min_w(HASH_WIDTH)
-                        .on_click(move |_| {
-                            selected.set(Some(id.clone()));
-                        }),
-                )
-                .child(
                     text(
                         report
                             .measured_size()
@@ -499,6 +510,17 @@ fn candidate_grid(
                     .w(SIZE_WIDTH),
                 )
                 .child(text(report.shape()).w(SHAPE_WIDTH))
+                .child(
+                    button(report.short_hashes())
+                        .flex_1()
+                        .min_w(HASH_WIDTH)
+                        .on_click(move |_| {
+                            selected.set(Some(id.clone()));
+                        }),
+                )
+                .child(button("候補外").w(EXCLUDE_WIDTH).on_click(move |_| {
+                    let _ = exclude.send(Command::Exclude(exclude_id.clone()));
+                }))
         },
     );
 
@@ -523,9 +545,10 @@ fn candidate_grid(
                             })
                             .child(text("Hide").w(HIDE_WIDTH))
                             .child(text("承認").w(APPROVE_WIDTH))
-                            .child(text("VS-FS-GEOME").flex_1().min_w(HASH_WIDTH))
                             .child(text("サイズ").w(SIZE_WIDTH))
-                            .child(text("種別").w(SHAPE_WIDTH)),
+                            .child(text("種別").w(SHAPE_WIDTH))
+                            .child(text("VS-FS-GEOME").flex_1().min_w(HASH_WIDTH))
+                            .child(text("").w(EXCLUDE_WIDTH)),
                     )
                     .child(
                         div()
@@ -732,7 +755,7 @@ mod tests {
                 .child(text("ユーザー承認済み"))
         });
         ui.handle_event(WindowEvent::Resized {
-            size: SizeI::new(1030, 760),
+            size: SizeI::new(1120, 760),
             scale: Scale::ONE,
         });
         ui.handle_event(WindowEvent::Focused(true));
@@ -774,8 +797,10 @@ mod tests {
         }
 
         assert!(rect("一括操作").x < rect("Hide").x);
-        assert!(rect("承認に移動").x < rect("aaaaaa-bbbbbb-cccccc").x);
-        assert!(rect("aaaaaa-bbbbbb-cccccc").x < rect("サイズ不明").x);
+        assert!(rect("承認に移動").x < rect("サイズ不明").x);
+        assert!(rect("サイズ不明").x < rect("Quad").x);
+        assert!(rect("Quad").x < rect("aaaaaa-bbbbbb-cccccc").x);
+        assert!(rect("aaaaaa-bbbbbb-cccccc").x < rect("候補外").x);
         click(&mut ui, "aaaaaa-bbbbbb-cccccc");
         assert!(rect(&detail).x < rect("Hide").x);
         click(&mut ui, "候補をすべて Hide");
@@ -787,6 +812,10 @@ mod tests {
         assert!(
             matches!(receive.try_recv(), Ok(Command::Approve(key)) if key == "3:quad-local.conf")
         );
+        click(&mut ui, "候補外");
+        assert!(matches!(
+            receive.try_recv(), Ok(Command::Exclude(key)) if key == "3:quad-local.conf"
+        ));
         let header = rect("Hide");
         let footer = rect("ユーザー承認済み");
         let snapshot = snapshot_handle.unwrap();
@@ -847,12 +876,12 @@ mod tests {
         ui.update();
         assert_eq!(rect("ユーザー承認済み").y, footer.y + 80);
 
-        let size_column = rect("サイズ").x;
+        let right_column = rect("候補外").x;
         ui.handle_event(WindowEvent::Resized {
             size: SizeI::new(1230, 760),
             scale: Scale::ONE,
         });
         ui.update();
-        assert!(rect("サイズ").x > size_column);
+        assert!(rect("候補外").x > right_column);
     }
 }
