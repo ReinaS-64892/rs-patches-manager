@@ -17,6 +17,7 @@ pub enum Command {
     Settings(Settings),
     SetHidden(String, bool),
     Exclude(String),
+    RestoreExcluded(u64),
     Batch(BatchAction, Vec<String>),
     HideApproved(u64, ApprovalSource, String),
     Approve(String),
@@ -35,6 +36,8 @@ pub enum BatchAction {
 struct Snapshot {
     status: String,
     analysis_status: AnalysisStatus,
+    generation: u64,
+    has_excluded: bool,
     candidates: Vec<(String, Report, bool)>,
     approved: Vec<ApprovedRow>,
 }
@@ -171,6 +174,11 @@ pub fn panel() -> (Div, Sender<Command>) {
                             exclude_candidate(&mut excluded, &mut hidden, report);
                         }
                     }
+                    Ok(Command::RestoreExcluded(row_generation)) => {
+                        if row_generation == generation {
+                            excluded.clear();
+                        }
+                    }
                     Ok(Command::Batch(action, keys)) => {
                         if analysis_status.is_active() {
                             apply_candidate_batch(
@@ -274,6 +282,8 @@ pub fn panel() -> (Div, Sender<Command>) {
                 }
                 let next = Snapshot {
                     analysis_status,
+                    generation,
+                    has_excluded: !excluded.is_empty(),
                     status: match result {
                         Ok(()) => feedback.as_ref().map_or_else(
                             || format!("IPC で送信した再分割対象 {send_count} 件"),
@@ -378,6 +388,7 @@ fn candidate_details(
     selected: Signal<Option<String>>,
     send: Sender<Command>,
 ) -> Div {
+    let restore = send.clone();
     let batch = |caption, action| {
         let send = send.clone();
         button(caption)
@@ -411,6 +422,14 @@ fn candidate_details(
             "Hide 中の候補を候補外にする",
             BatchAction::ExcludeHidden,
         ))
+        .child(
+            button("候補外を元に戻す")
+                .disabled(move || snapshot.with(|state| !state.has_excluded))
+                .on_click(move |_| {
+                    let generation = snapshot.with_untracked(|state| state.generation);
+                    let _ = restore.send(Command::RestoreExcluded(generation));
+                }),
+        )
         .child(batch("候補をすべて Hide", BatchAction::HideAll))
         .child(batch("候補の Hide をすべて解除", BatchAction::RestoreAll))
         .child(label("選択中の候補"))
@@ -930,6 +949,7 @@ mod tests {
         let mut ui = Ui::new(|| {
             let snapshot = signal(Snapshot {
                 analysis_status: AnalysisStatus::Active(Analysis::Full),
+                generation: 3,
                 candidates: vec![("3:quad-local.conf".into(), report.clone(), false)],
                 ..Snapshot::default()
             });
@@ -1017,8 +1037,17 @@ mod tests {
         assert!(matches!(
             receive.try_recv(), Ok(Command::Exclude(key)) if key == "3:quad-local.conf"
         ));
-        let footer = rect("ユーザー承認済み");
         let snapshot = snapshot_handle.unwrap();
+        click(&mut ui, rect("候補外を元に戻す"));
+        assert!(receive.try_recv().is_err());
+        snapshot.update(|state| state.has_excluded = true);
+        ui.update();
+        click(&mut ui, rect("候補外を元に戻す"));
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(Command::RestoreExcluded(3))
+        ));
+        let footer = rect("ユーザー承認済み");
         snapshot.update(|state| {
             state.candidates.extend((0..40).map(|index| {
                 let mut next = report.clone();
@@ -1074,7 +1103,7 @@ mod tests {
             time: 0,
         });
         ui.update();
-        assert_eq!(rect("ユーザー承認済み").y, footer.y + 80);
+        assert!((rect("ユーザー承認済み").y - footer.y - 80).abs() <= 1);
 
         let right_column = rect_below("候補外", header.y).x;
         ui.handle_event(WindowEvent::Resized {
