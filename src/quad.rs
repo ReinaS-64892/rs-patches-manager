@@ -191,8 +191,44 @@ impl Report {
         &self.draw_key
     }
 
-    pub fn shape(&self) -> &str {
-        field(&self.text, "# Shape:").unwrap_or("Plane")
+    pub fn short_hashes(&self) -> String {
+        format!(
+            "{}-{}-{}",
+            &self.key[..6],
+            &self.key[40..46],
+            &self.key[80..86]
+        )
+    }
+
+    pub fn shape(&self) -> &'static str {
+        match field(&self.text, "# Shape:") {
+            Some("Unity Quad") => "Quad",
+            Some("Unity Plane") => "Plane",
+            _ => "Generic Plane",
+        }
+    }
+
+    pub fn measured_size(&self) -> Option<&str> {
+        self.size_field("# Measured span (m):")
+            .or_else(|| self.size_field("# Longest primitive side (m):"))
+            .or_else(|| self.size_field("# Longest source edge (m):"))
+    }
+
+    pub fn manual_sizes(&self) -> (&str, &str) {
+        (
+            self.size_field("# Manual world size (m):")
+                .unwrap_or_default(),
+            self.size_field("# Manual split size (m):")
+                .unwrap_or_default(),
+        )
+    }
+
+    fn size_field(&self, label: &str) -> Option<&str> {
+        field(&self.text, label).filter(|value| {
+            value
+                .parse::<f64>()
+                .is_ok_and(|value| value.is_finite() && value > 0.0)
+        })
     }
 
     pub fn world_name(&self) -> Option<&str> {
@@ -318,6 +354,35 @@ impl Targets {
         atomic_file(&self.directory.join(&report.name), report.text.as_bytes())?;
         self.user.retain(|item| item.name != report.name);
         self.user.push(report);
+        Ok(())
+    }
+
+    pub fn has_user_approval(&self, report: &Report, world: Option<&World>) -> bool {
+        let name = world.filter(|world| valid_world(&world.id)).map_or_else(
+            || report.name.clone(),
+            |world| format!("{}-{}", world.id, report.name),
+        );
+        self.user
+            .iter()
+            .any(|item| item.name == name || (item.world_id.is_none() && item.name == report.name))
+    }
+
+    pub fn update_user_sizes(
+        &mut self,
+        name: &str,
+        world_size: &str,
+        split_size: &str,
+    ) -> io::Result<()> {
+        let report = self
+            .user
+            .iter_mut()
+            .find(|report| report.name == name)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "承認済み対象が見つかりません")
+            })?;
+        let next = report.with_manual_sizes(world_size, split_size)?;
+        atomic_file(&self.directory.join(&next.name), next.text.as_bytes())?;
+        *report = next;
         Ok(())
     }
 
@@ -594,6 +659,49 @@ mod tests {
         assert!(ipc.suggestions()?.is_empty());
         drop(ipc);
         assert!(!root.join("control").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn edits_the_saved_approval_without_changing_its_identity() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("config.json");
+        let mut targets = Targets::load(&config)?;
+        let report = targets
+            .bundled
+            .iter()
+            .find(|report| report.measured_size().is_none())
+            .unwrap()
+            .clone();
+        let world = World {
+            id: "wrld_29917391-8f96-4fd3-b65b-cf4d2f125160".into(),
+            name: Some("凍空の夜想曲".into()),
+        };
+
+        assert_eq!(
+            report
+                .short_hashes()
+                .split('-')
+                .map(str::len)
+                .collect::<Vec<_>>(),
+            [6, 6, 6]
+        );
+        assert!(!targets.has_user_approval(&report, Some(&world)));
+        targets.approve(&report, Some(&world))?;
+        assert!(targets.has_user_approval(&report, Some(&world)));
+        assert!(!targets.has_user_approval(&report, None));
+
+        let name = targets.user[0].name.clone();
+        assert!(targets.update_user_sizes(&name, "-10", "7.5").is_err());
+        assert_eq!(targets.user[0].manual_sizes(), report.manual_sizes());
+        targets.update_user_sizes(&name, "1200", "7.5")?;
+
+        let reloaded = Targets::load(&config)?;
+        assert_eq!(reloaded.user.len(), 1);
+        assert_eq!(reloaded.user[0].name, name);
+        assert_eq!(reloaded.user[0].world_name(), world.name.as_deref());
+        assert_eq!(reloaded.user[0].manual_sizes(), ("1200", "7.5"));
+        assert_eq!(reloaded.user[0].measured_size(), None);
         Ok(())
     }
 

@@ -15,15 +15,26 @@ use rs_patches_manager::world::World;
 pub enum Command {
     World(Option<World>),
     Settings(Settings),
-    Hide(String),
+    SetHidden(String, bool),
+    Batch(u64, BatchAction),
     HideApproved(u64, ApprovalSource, String),
-    Approve(String, String, String),
+    Approve(String),
+    SaveSizes(String, String, String),
     Stop,
+}
+
+#[derive(Clone, Copy)]
+pub enum BatchAction {
+    ExcludeHidden,
+    HideAll,
+    RestoreAll,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Snapshot {
     status: String,
+    generation: u64,
+    has_hidden: bool,
     analysis_status: AnalysisStatus,
     candidates: Vec<(String, Report, bool)>,
     approved: Vec<ApprovedRow>,
@@ -59,6 +70,7 @@ pub fn panel() -> (Div, Sender<Command>) {
     let distance = signal(defaults.distance);
     let approved_filter = signal(ApprovedFilter::CurrentWorld);
     let snapshot = signal(Snapshot::default());
+    let selected = signal(None::<String>);
     let update = ui_channel(move |next| snapshot.set(next));
     let (send, receive) = mpsc::channel();
     let worker = thread::Builder::new().name("qs-ipc".into()).spawn(move || {
@@ -68,10 +80,11 @@ pub fn panel() -> (Div, Sender<Command>) {
             let mut settings = Settings::default();
             let mut world: Option<World> = None;
             let mut hidden = BTreeMap::new();
-            let mut approved = BTreeSet::new();
+            let mut excluded = BTreeSet::new();
             let mut suggestions: BTreeMap<String, Report> = BTreeMap::new();
             let mut generation = 0u64;
             let mut previous = Snapshot::default();
+            let mut feedback = None;
             loop {
                 let analysis_status = ipc.analysis_status();
                 let mut status = None;
@@ -85,11 +98,37 @@ pub fn panel() -> (Div, Sender<Command>) {
                     Ok(Command::Settings(next)) => {
                         settings = next;
                     }
-                    Ok(Command::Hide(key)) => {
+                    Ok(Command::SetHidden(key, hide)) => {
                         if analysis_status.is_active()
                             && let Some(report) = suggestions.get(&key)
                         {
-                            toggle_hide(&mut hidden, report);
+                            if hide {
+                                hidden.insert(report.draw_key().to_owned(), report.clone());
+                            } else {
+                                hidden.remove(report.draw_key());
+                            }
+                        }
+                    }
+                    Ok(Command::Batch(row_generation, action)) => {
+                        if row_generation == generation && analysis_status.is_active() {
+                            match action {
+                                BatchAction::ExcludeHidden => {
+                                    let hidden_candidates: Vec<_> = suggestions
+                                        .values()
+                                        .filter(|report| hidden.contains_key(report.draw_key()))
+                                        .collect();
+                                    for report in hidden_candidates {
+                                        excluded.insert(report.name.clone());
+                                        hidden.remove(report.draw_key());
+                                    }
+                                }
+                                BatchAction::HideAll => {
+                                    for report in suggestions.values() {
+                                        hidden.insert(report.draw_key().to_owned(), report.clone());
+                                    }
+                                }
+                                BatchAction::RestoreAll => hidden.clear(),
+                            }
                         }
                     }
                     Ok(Command::HideApproved(row_generation, source, name)) => {
@@ -105,31 +144,34 @@ pub fn panel() -> (Div, Sender<Command>) {
                             toggle_hide(&mut hidden, report);
                         }
                     }
-                    Ok(Command::Approve(key, world_size, split_size)) => {
+                    Ok(Command::Approve(key)) => {
                         if let Some(report) = suggestions.get(&key) {
-                            match report
-                                .with_manual_sizes(&world_size, &split_size)
-                                .and_then(|report| targets.approve(&report, world.as_ref()))
-                            {
+                            status = Some(match targets.approve(report, world.as_ref()) {
                                 Ok(()) => {
-                                    approved.insert(report.name.clone());
                                     hidden.remove(report.draw_key());
-                                    status = Some("承認済み対象を保存しました".into());
+                                    "承認済み対象を保存しました".into()
                                 }
                                 Err(error) => {
-                                    status = Some(format!(
-                                        "承認済み対象を保存できませんでした ({error})"
-                                    ))
+                                    format!("承認済み対象を保存できませんでした ({error})")
                                 }
-                            }
+                            });
                         }
+                    }
+                    Ok(Command::SaveSizes(name, world_size, split_size)) => {
+                        status = Some(
+                            match targets.update_user_sizes(&name, &world_size, &split_size) {
+                                Ok(()) => "手動サイズを保存しました".into(),
+                                Err(error) => format!("手動サイズを保存できませんでした ({error})"),
+                            },
+                        );
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                 }
                 if reset {
+                    feedback = None;
                     generation += 1;
                     hidden.clear();
-                    approved.clear();
+                    excluded.clear();
                     suggestions.clear();
                     ipc.reset_session();
                 }
@@ -145,7 +187,10 @@ pub fn panel() -> (Div, Sender<Command>) {
                     suggestions = ipc
                         .suggestions()?
                         .into_iter()
-                        .filter(|report| !approved.contains(&report.name))
+                        .filter(|report| {
+                            !excluded.contains(&report.name)
+                                && !targets.has_user_approval(report, world.as_ref())
+                        })
                         .map(|report| (format!("{generation}:{}", report.name), report))
                         .collect();
                 }
@@ -172,12 +217,20 @@ pub fn panel() -> (Div, Sender<Command>) {
                     })
                     .collect();
                 approved_rows.sort_by_key(|row| !row.current_world);
+                if status.is_some() {
+                    feedback = status;
+                }
                 let next = Snapshot {
                     analysis_status,
-                    status: status.unwrap_or_else(|| match result {
-                        Ok(()) => format!("IPC で送信した再分割対象 {send_count} 件"),
+                    generation,
+                    has_hidden: !hidden.is_empty(),
+                    status: match result {
+                        Ok(()) => feedback.as_ref().map_or_else(
+                            || format!("IPC で送信した再分割対象 {send_count} 件"),
+                            |message| format!("{message} / 再分割対象 {send_count} 件"),
+                        ),
                         Err(error) => format!("QS IPC を更新できませんでした ({error})"),
-                    }),
+                    },
                     candidates: suggestions
                         .iter()
                         .map(|(key, report)| {
@@ -219,174 +272,587 @@ pub fn panel() -> (Div, Sender<Command>) {
         }));
     });
 
-    let actions = send.clone();
-    let approved_actions = send.clone();
-    let view =
-        div()
-            .flex()
-            .flex_col()
-            .gap(14.0_f32)
-            .child(heading("DXVK-Quad subdivision"))
-            .child(
-                card()
-                    .gap(12.0_f32)
-                    .child(checkbox(enabled, "Quad subdivision を有効にする"))
-                    .child(checkbox(distance, "距離に応じて再分割する"))
-                    .child(text(move || match snapshot.get().analysis_status {
+    let settings_view = card()
+        .gap(8.0_f32)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(12.0_f32)
+                .child(checkbox(enabled, "Quad subdivision を有効にする"))
+                .child(checkbox(distance, "距離に応じて再分割する"))
+                .child(text(move || {
+                    snapshot.with(|s| match s.analysis_status {
                         AnalysisStatus::Waiting => "解析状態を待機中",
                         AnalysisStatus::Disabled => "解析は無効 (DXVK_QS_ANALYSIS=1 で起動)",
                         AnalysisStatus::Active(Analysis::Primitive) => "解析中 (Primitive)",
                         AnalysisStatus::Active(Analysis::Full) => "解析中 (Full)",
-                    }))
-                    .child(show(
-                        move || snapshot.get().analysis_status.is_active(),
-                        move || {
-                            select(
-                                analysis,
-                                vec![
-                                    (Analysis::Primitive, "Primitive".into()),
-                                    (Analysis::Full, "Full".into()),
-                                ],
-                            )
+                    })
+                }))
+                .child(show(
+                    move || snapshot.with(|s| s.analysis_status.is_active()),
+                    move || {
+                        select(
+                            analysis,
+                            vec![
+                                (Analysis::Primitive, "Primitive".into()),
+                                (Analysis::Full, "Full".into()),
+                            ],
+                        )
+                    },
+                )),
+        )
+        .child(text(move || snapshot.with(|s| s.status.clone())));
+
+    let view = div()
+        .flex()
+        .flex_col()
+        .gap(14.0_f32)
+        .child(heading("DXVK-Quad subdivision"))
+        .child(settings_view)
+        .child(
+            div()
+                .flex()
+                .gap(12.0_f32)
+                .child(candidate_details(snapshot, selected, send.clone()))
+                .child(candidate_grid(snapshot, selected, send.clone())),
+        )
+        .child(
+            card()
+                .gap(8.0_f32)
+                .child(label("ユーザー承認済み"))
+                .child(approved_list(
+                    snapshot,
+                    ApprovalSource::User,
+                    approved_filter,
+                    send.clone(),
+                )),
+        )
+        .child(
+            card()
+                .gap(8.0_f32)
+                .child(label("同梱の承認済み対象"))
+                .child(select(
+                    approved_filter,
+                    vec![
+                        (ApprovedFilter::CurrentWorld, "今いるワールド".into()),
+                        (ApprovedFilter::All, "すべて".into()),
+                        (ApprovedFilter::Other, "その他すべて".into()),
+                    ],
+                ))
+                .child(approved_list(
+                    snapshot,
+                    ApprovalSource::Bundled,
+                    approved_filter,
+                    send.clone(),
+                )),
+        );
+    (view, send)
+}
+
+fn candidate_details(
+    snapshot: Signal<Snapshot>,
+    selected: Signal<Option<String>>,
+    send: Sender<Command>,
+) -> Div {
+    let batch = |caption, action| {
+        let send = send.clone();
+        button(caption)
+            .disabled(move || {
+                snapshot.with(|state| {
+                    !state.analysis_status.is_active()
+                        || !match action {
+                            BatchAction::ExcludeHidden => {
+                                state.candidates.iter().any(|(_, _, hidden)| *hidden)
+                            }
+                            BatchAction::HideAll => {
+                                state.candidates.iter().any(|(_, _, hidden)| !hidden)
+                            }
+                            BatchAction::RestoreAll => state.has_hidden,
+                        }
+                })
+            })
+            .on_click(move |_| {
+                let generation = snapshot.with_untracked(|s| s.generation);
+                let _ = send.send(Command::Batch(generation, action));
+            })
+    };
+
+    card()
+        .w(320.0)
+        .flex_none()
+        .gap(8.0_f32)
+        .child(label("一括操作"))
+        .child(batch(
+            "Hide 中の候補を候補外にする",
+            BatchAction::ExcludeHidden,
+        ))
+        .child(batch("候補をすべて Hide", BatchAction::HideAll))
+        .child(batch("すべての Hide を解除", BatchAction::RestoreAll))
+        .child(label("選択中の候補"))
+        .child(
+            div()
+                .h(234.0)
+                .min_w(0.0)
+                .overflow_scroll()
+                .p(8.0_f32)
+                .rounded(6.0_f32)
+                .dyn_style(|s| s.bg(theme().surface_muted))
+                .child(
+                    text(move || {
+                        let key = selected.get();
+                        snapshot.with(|state| {
+                            state
+                                .candidates
+                                .iter()
+                                .find(|(id, _, _)| key.as_ref() == Some(id))
+                                .map(|(_, report, _)| format!("{}\n\n{}", report.name, report.text))
+                                .unwrap_or_else(|| {
+                                    "一覧のハッシュを選ぶと詳細を表示します。".into()
+                                })
+                        })
+                    })
+                    .text_size(12.0_f32)
+                    .whitespace_nowrap(),
+                ),
+        )
+}
+
+const HIDE_WIDTH: f32 = 56.0;
+const APPROVE_WIDTH: f32 = 110.0;
+const HASH_WIDTH: f32 = 176.0;
+const SIZE_WIDTH: f32 = 104.0;
+const SHAPE_WIDTH: f32 = 112.0;
+const GRID_MIN_WIDTH: f32 =
+    HIDE_WIDTH + APPROVE_WIDTH + HASH_WIDTH + SIZE_WIDTH + SHAPE_WIDTH + 40.0;
+
+fn grid_row() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(6.0_f32)
+        .px(8.0_f32)
+        .flex_none()
+}
+
+fn candidate_grid(
+    snapshot: Signal<Snapshot>,
+    selected: Signal<Option<String>>,
+    send: Sender<Command>,
+) -> Div {
+    let height = signal(352.0_f32);
+    let drag_start = std::cell::Cell::new(0.0);
+    let clamp_height = |value: f32| value.clamp(140.0, 840.0);
+    let rows = for_each(
+        move || snapshot.with(|s| s.candidates.clone()),
+        |(id, report, _)| (id.clone(), report.text.clone()),
+        move |(id, report, _)| {
+            let hide = send.clone();
+            let approve = send.clone();
+            let checked_id = id.clone();
+            let hide_id = id.clone();
+            let approve_id = id.clone();
+            let marked_id = id.clone();
+            let checked = Binding::new(
+                move || {
+                    snapshot.with(|s| {
+                        s.candidates
+                            .iter()
+                            .any(|(key, _, hidden)| key == &checked_id && *hidden)
+                    })
+                },
+                move |value| {
+                    let _ = hide.send(Command::SetHidden(hide_id.clone(), value));
+                },
+            );
+            grid_row()
+                .py(4.0_f32)
+                .dyn_style(move |s| {
+                    let t = theme();
+                    s.border_b(1.0_f32).border_color(t.surface_muted).bg(
+                        if selected.with(|key| key.as_ref() == Some(&marked_id)) {
+                            t.selected
+                        } else {
+                            t.surface
                         },
-                    ))
-                    .child(text(move || snapshot.get().status))
-                    .child(label("承認済み対象"))
-                    .child(select(
-                        approved_filter,
-                        vec![
-                            (ApprovedFilter::CurrentWorld, "今いるワールド".into()),
-                            (ApprovedFilter::All, "すべて".into()),
-                            (ApprovedFilter::Other, "その他すべて".into()),
-                        ],
-                    ))
-                    .child(show(
-                        move || !snapshot.get().analysis_status.is_active(),
-                        move || text("一時非表示は解析中に使えます。"),
-                    ))
-                    .child(for_each(
-                        move || {
-                            let filter = approved_filter.get();
-                            snapshot
-                                .get()
-                                .approved
-                                .into_iter()
-                                .filter(|row| match filter {
+                    )
+                })
+                .child(div().w(HIDE_WIDTH).child(checkbox(checked, "")))
+                .child(button("承認に移動").w(APPROVE_WIDTH).on_click(move |_| {
+                    let _ = approve.send(Command::Approve(approve_id.clone()));
+                }))
+                .child(
+                    button(report.short_hashes())
+                        .flex_1()
+                        .min_w(HASH_WIDTH)
+                        .on_click(move |_| {
+                            selected.set(Some(id.clone()));
+                        }),
+                )
+                .child(
+                    text(
+                        report
+                            .measured_size()
+                            .map_or_else(|| "サイズ不明".into(), |size| format!("{size} m")),
+                    )
+                    .w(SIZE_WIDTH),
+                )
+                .child(text(report.shape()).w(SHAPE_WIDTH))
+        },
+    );
+
+    card()
+        .flex_1()
+        .min_w(0.0)
+        .gap(8.0_f32)
+        .child(label(move || {
+            snapshot.with(|s| format!("解析候補 {} 件", s.candidates.len()))
+        }))
+        .child(
+            div().min_w(0.0).overflow_x_scroll().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(GRID_MIN_WIDTH)
+                    .child(
+                        grid_row()
+                            .py(7.0_f32)
+                            .dyn_style(|s| {
+                                s.bg(theme().surface_muted).text_color(theme().text_muted)
+                            })
+                            .child(text("Hide").w(HIDE_WIDTH))
+                            .child(text("承認").w(APPROVE_WIDTH))
+                            .child(text("VS-FS-GEOME").flex_1().min_w(HASH_WIDTH))
+                            .child(text("サイズ").w(SIZE_WIDTH))
+                            .child(text("種別").w(SHAPE_WIDTH)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .overflow_y_scroll()
+                            .dyn_style(move |s| s.h(height.get()))
+                            .child(rows),
+                    ),
+            ),
+        )
+        .child(
+            div()
+                .h(24.0)
+                .flex()
+                .items_center()
+                .justify_center()
+                .focusable()
+                .select_none()
+                .cursor(CursorIcon::NsResize)
+                .hover(|s| s.bg(theme().hover))
+                .focused(|s| s.bg(theme().selected))
+                .grab_threshold(1.0)
+                .on_grab(move |event| match event.phase {
+                    GrabPhase::Start => drag_start.set(height.get_untracked()),
+                    GrabPhase::Move | GrabPhase::End => {
+                        height.set(clamp_height(drag_start.get() + event.total.y));
+                    }
+                    GrabPhase::Cancel => height.set(drag_start.get()),
+                })
+                .on_key_down(move |event| {
+                    let delta = match event.key {
+                        Key::Named(NamedKey::ArrowUp) => -24.0,
+                        Key::Named(NamedKey::ArrowDown) => 24.0,
+                        _ => return,
+                    };
+                    event.prevent_default();
+                    height.update(|value| *value = clamp_height(*value + delta));
+                })
+                .child(
+                    text("一覧の高さを調整")
+                        .text_size(11.0_f32)
+                        .dyn_style(|s| s.text_color(theme().text_muted)),
+                ),
+        )
+}
+
+fn approved_list(
+    snapshot: Signal<Snapshot>,
+    source: ApprovalSource,
+    filter: Signal<ApprovedFilter>,
+    send: Sender<Command>,
+) -> impl IntoView {
+    for_each(
+        move || {
+            let filter = filter.get();
+            snapshot.with(|s| {
+                s.approved
+                    .iter()
+                    .filter(|row| {
+                        row.source == source
+                            && (source == ApprovalSource::User
+                                || match filter {
                                     ApprovedFilter::CurrentWorld => row.current_world,
                                     ApprovedFilter::All => true,
                                     ApprovedFilter::Other => !row.current_world,
                                 })
-                                .collect()
-                        },
-                        |row| {
-                            (
-                                row.generation,
-                                row.source == ApprovalSource::User,
-                                row.report.name.clone(),
-                                row.current_world,
-                                row.can_hide,
-                                row.hidden,
-                            )
-                        },
-                        move |row| {
-                            let send = approved_actions.clone();
-                            let source = match row.source {
-                                ApprovalSource::Bundled => "同梱",
-                                ApprovalSource::User => "ユーザー",
-                            };
-                            let world_name = row.report.world_name();
-                            let world = world_name.unwrap_or("ワールド指定なし");
-                            let status = if row.hidden {
-                                " / 一時非表示"
-                            } else if !row.current_world && world_name.is_some() {
-                                " / 別ワールド"
-                            } else {
-                                ""
-                            };
-                            let name = row.report.name.clone();
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(4.0_f32)
-                                .child(text(format!(
-                                    "[{source}] {world} / {}{status}",
-                                    row.report.shape()
-                                )))
-                                .child(text(row.report.name).text_size(11.0_f32))
-                                .child(
-                                    button(if row.hidden {
-                                        "承認済みに戻す"
-                                    } else {
-                                        "一時非表示に移す"
-                                    })
-                                    .disabled(move || !row.can_hide)
-                                    .on_click(move |_| {
-                                        let _ = send.send(Command::HideApproved(
-                                            row.generation,
-                                            row.source,
-                                            name.clone(),
-                                        ));
-                                    }),
-                                )
-                        },
-                    ))
-                    .child(show(
-                        move || !snapshot.get().candidates.is_empty(),
-                        move || label("解析候補"),
-                    ))
-                    .child(for_each(
-                        move || snapshot.get().candidates,
-                        |(key, _, hidden)| (key.clone(), *hidden),
-                        move |(key, report, hidden)| {
-                            let hide = actions.clone();
-                            let hide_key = key.clone();
-                            let approve = actions.clone();
-                            let size = signal(String::new());
-                            let split = signal(String::new());
-                            let shape = report
-                                .text
-                                .lines()
-                                .find_map(|line| line.strip_prefix("# Shape: "))
-                                .unwrap_or("Plane")
-                                .to_owned();
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(6.0_f32)
-                                .child(text(shape))
-                                .child(text(report.name).text_size(11.0_f32))
-                                .child(label("手動ワールドサイズ / 分割幅 (m、任意)"))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(8.0_f32)
-                                        .child(text_field(size).w(100.0_f32))
-                                        .child(text_field(split).w(100.0_f32)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(8.0_f32)
-                                        .child(
-                                            button(if hidden {
-                                                "非表示を解除"
-                                            } else {
-                                                "描画を非表示"
-                                            })
-                                            .on_click(move |_| {
-                                                let _ = hide.send(Command::Hide(hide_key.clone()));
-                                            }),
-                                        )
-                                        .child(button("承認して保存").on_click(move |_| {
-                                            let _ = approve.send(Command::Approve(
-                                                key.clone(),
-                                                size.get(),
-                                                split.get(),
-                                            ));
-                                        })),
-                                )
-                        },
-                    )),
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        },
+        |row| {
+            (
+                row.generation,
+                row.report.name.clone(),
+                row.report.text.clone(),
+                row.can_hide,
+                row.hidden,
+            )
+        },
+        move |row| {
+            let hide = send.clone();
+            let save = send.clone();
+            let hide_name = row.report.name.clone();
+            let save_name = row.report.name.clone();
+            let is_user = row.source == ApprovalSource::User;
+            let (world_size, split_size) = row.report.manual_sizes();
+            let size_label = row
+                .report
+                .measured_size()
+                .map(|value| format!("{value} m"))
+                .or_else(|| (!world_size.is_empty()).then(|| format!("{world_size} m (手動)")))
+                .unwrap_or_else(|| "サイズ不明".into());
+            let size = signal(world_size.to_owned());
+            let split = signal(split_size.to_owned());
+            let needs_size = is_user && row.report.measured_size().is_none();
+            div()
+                .flex()
+                .flex_col()
+                .gap(6.0_f32)
+                .p(8.0_f32)
+                .dyn_style(|s| s.border_b(1.0_f32).border_color(theme().surface_muted))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(10.0_f32)
+                        .child(text(
+                            row.report
+                                .world_name()
+                                .unwrap_or("ワールド指定なし")
+                                .to_owned(),
+                        ))
+                        .child(text(row.report.short_hashes()))
+                        .child(text(row.report.shape()))
+                        .child(text(size_label))
+                        .child(
+                            button(if row.hidden { "Hide を解除" } else { "Hide" })
+                                .disabled(move || !row.can_hide)
+                                .on_click(move |_| {
+                                    let _ = hide.send(Command::HideApproved(
+                                        row.generation,
+                                        row.source,
+                                        hide_name.clone(),
+                                    ));
+                                }),
+                        ),
+                )
+                .child(show(
+                    move || needs_size,
+                    move || {
+                        let save = save.clone();
+                        let name = save_name.clone();
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(8.0_f32)
+                            .child(label("ワールドサイズ (m)"))
+                            .child(text_field(size).w(100.0))
+                            .child(label("分割幅 (m、任意)"))
+                            .child(text_field(split).w(100.0))
+                            .child(button("サイズを保存").on_click(move |_| {
+                                let _ = save.send(Command::SaveSizes(
+                                    name.clone(),
+                                    size.get(),
+                                    split.get(),
+                                ));
+                            }))
+                    },
+                ))
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anti_webui::core::Ui;
+    use anti_webui::core::event::{
+        Modifiers, PointerButton, ScrollPhase, ScrollSource, WindowEvent,
+    };
+    use anti_webui::core::geometry::{PointF, Scale, SizeI};
+    use anti_webui::core::tree::{NodeKind, with_doc};
+    use std::time::Instant;
+
+    #[test]
+    fn candidate_grid_selects_a_report_and_sends_row_and_batch_actions() {
+        let (send, receive) = mpsc::channel();
+        let report = Report::parse(
+            "quad-local.conf",
+            &format!(
+                "# Plane analysis report\n# Shape: Unity Quad\n# VS SHA-1: {}\n# PS SHA-1: {}\n\
+                 # Geometry SHA-1: {}\n# Planar triangles: 2 / 2\n# World size unavailable\n",
+                "a".repeat(40),
+                "b".repeat(40),
+                "c".repeat(40),
+            ),
+        )
+        .unwrap();
+        let detail = format!("{}\n\n{}", report.name, report.text);
+        let mut snapshot_handle = None;
+        let mut ui = Ui::new(|| {
+            let snapshot = signal(Snapshot {
+                generation: 3,
+                analysis_status: AnalysisStatus::Active(Analysis::Full),
+                candidates: vec![("3:quad-local.conf".into(), report.clone(), false)],
+                ..Snapshot::default()
+            });
+            snapshot_handle = Some(snapshot);
+            let selected = signal(None);
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .child(candidate_details(snapshot, selected, send.clone()))
+                        .child(candidate_grid(snapshot, selected, send)),
+                )
+                .child(text("ユーザー承認済み"))
+        });
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1030, 760),
+            scale: Scale::ONE,
+        });
+        ui.handle_event(WindowEvent::Focused(true));
+        ui.update();
+        let _ = ui.paint(Instant::now());
+
+        fn rect(label: &str) -> anti_webui::core::geometry::RectI {
+            with_doc(|doc| {
+                doc.nodes
+                    .iter()
+                    .find_map(|(id, node)| match &node.kind {
+                        NodeKind::Text(text) if text.text == label => doc.window_rect(id),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing rendered text: {label}"))
+            })
+        }
+
+        fn click(ui: &mut Ui, label: &str) {
+            let r = rect(label);
+            let position = PointF::new(
+                r.x as f32 + r.width as f32 / 2.0,
+                r.y as f32 + r.height as f32 / 2.0,
             );
-    (view, send)
+            ui.handle_event(WindowEvent::PointerMoved {
+                position,
+                modifiers: Modifiers::default(),
+            });
+            for pressed in [true, false] {
+                ui.handle_event(WindowEvent::PointerButton {
+                    position,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                    time: 0,
+                });
+            }
+            ui.update();
+        }
+
+        assert!(rect("一括操作").x < rect("Hide").x);
+        assert!(rect("承認に移動").x < rect("aaaaaa-bbbbbb-cccccc").x);
+        assert!(rect("aaaaaa-bbbbbb-cccccc").x < rect("サイズ不明").x);
+        click(&mut ui, "aaaaaa-bbbbbb-cccccc");
+        assert!(rect(&detail).x < rect("Hide").x);
+        click(&mut ui, "候補をすべて Hide");
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(Command::Batch(3, BatchAction::HideAll))
+        ));
+        click(&mut ui, "承認に移動");
+        assert!(
+            matches!(receive.try_recv(), Ok(Command::Approve(key)) if key == "3:quad-local.conf")
+        );
+        let header = rect("Hide");
+        let footer = rect("ユーザー承認済み");
+        let snapshot = snapshot_handle.unwrap();
+        snapshot.update(|state| {
+            state.candidates.extend((0..40).map(|index| {
+                let mut next = report.clone();
+                next.name = format!("quad-{index}.conf");
+                next.text = next.text.replace(
+                    "World size unavailable",
+                    &format!("Measured span (m): {}", 100 + index),
+                );
+                let next = Report::parse(&next.name, &next.text).unwrap();
+                (format!("3:{}", next.name), next, false)
+            }));
+        });
+        ui.update();
+        assert_eq!(rect("ユーザー承認済み").y, footer.y);
+        let first_row = rect("サイズ不明");
+        ui.handle_event(WindowEvent::Scroll {
+            position: PointF::new(first_row.x as f32 + 5.0, first_row.y as f32 + 5.0),
+            delta_x: 0.0,
+            delta_y: 90.0,
+            modifiers: Modifiers::default(),
+            source: ScrollSource::Unknown,
+            phase: ScrollPhase::Single,
+            time: 0,
+        });
+        ui.update();
+        assert!(rect("サイズ不明").y < first_row.y);
+        assert_eq!(rect("Hide").y, header.y);
+        assert_eq!(rect("ユーザー承認済み").y, footer.y);
+
+        let grip = rect("一覧の高さを調整");
+        let position = PointF::new(grip.x as f32 + 5.0, grip.y as f32 + 5.0);
+        ui.handle_event(WindowEvent::PointerMoved {
+            position,
+            modifiers: Modifiers::default(),
+        });
+        ui.handle_event(WindowEvent::PointerButton {
+            position,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        let end = PointF::new(position.x, position.y + 80.0);
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: end,
+            modifiers: Modifiers::default(),
+        });
+        ui.handle_event(WindowEvent::PointerButton {
+            position: end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.update();
+        assert_eq!(rect("ユーザー承認済み").y, footer.y + 80);
+
+        let size_column = rect("サイズ").x;
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1230, 760),
+            scale: Scale::ONE,
+        });
+        ui.update();
+        assert!(rect("サイズ").x > size_column);
+    }
 }
