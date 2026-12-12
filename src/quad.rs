@@ -603,7 +603,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let config = tmp.path().join("config.json");
         let mut targets = Targets::load(&config)?;
-        assert_eq!(targets.bundled.len(), 9);
+        assert_eq!(targets.bundled.len(), BUNDLED_TARGETS.len());
         assert!(targets.active(None).is_empty());
         let original = targets.bundled[0].clone();
         let world = World {
@@ -818,8 +818,9 @@ mod tests {
             name: Some("凍空の夜想曲".into()),
         };
         let bundled = targets.active(Some(&world))[0].clone();
+        let approved_before = targets.approved().count();
         targets.approve(&bundled.with_manual_sizes("3000", "20")?, Some(&world))?;
-        assert_eq!(targets.approved().count(), 10);
+        assert_eq!(targets.approved().count(), approved_before + 1);
         let active = targets.active(Some(&world));
         assert_eq!(active.len(), 2);
         assert!(
