@@ -46,7 +46,22 @@ struct Snapshot {
 enum ApprovedFilter {
     CurrentWorld,
     All,
-    Other,
+    Choose,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ApprovalWorld {
+    World(String),
+    Unspecified,
+}
+
+impl ApprovalWorld {
+    fn matches(&self, report: &Report) -> bool {
+        match self {
+            Self::World(id) => report.world_id() == Some(id.as_str()),
+            Self::Unspecified => report.world_id().is_none(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -126,6 +141,7 @@ pub fn panel() -> (Div, Sender<Command>) {
     let analysis = signal(defaults.analysis);
     let distance = signal(defaults.distance);
     let approved_filter = signal(ApprovedFilter::CurrentWorld);
+    let world_selection = signal(None);
     let snapshot = signal(Snapshot::default());
     let selected = signal(None::<String>);
     let update = ui_channel(move |next| snapshot.set(next));
@@ -262,7 +278,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                 } else {
                     0
                 };
-                let mut approved_rows: Vec<_> = targets
+                let approved_rows: Vec<_> = targets
                     .approved()
                     .map(|(source, report)| {
                         let applicable = report.for_world(world.as_ref());
@@ -276,7 +292,6 @@ pub fn panel() -> (Div, Sender<Command>) {
                         }
                     })
                     .collect();
-                approved_rows.sort_by_key(|row| !row.current_world);
                 if status.is_some() {
                     feedback = status;
                 }
@@ -379,7 +394,12 @@ pub fn panel() -> (Div, Sender<Command>) {
                 .child(candidate_details(snapshot, selected, send.clone()))
                 .child(candidate_grid(snapshot, selected, send.clone())),
         )
-        .child(approved_section(snapshot, approved_filter, send.clone()));
+        .child(approved_section(
+            snapshot,
+            approved_filter,
+            world_selection,
+            send.clone(),
+        ));
     (view, send)
 }
 
@@ -623,16 +643,55 @@ fn candidate_grid(
         )
 }
 
+fn approval_world_options(rows: &[ApprovedRow]) -> Vec<(ApprovalWorld, String)> {
+    let mut names = BTreeMap::new();
+    for row in rows {
+        let Some(id) = row.report.world_id() else {
+            names.insert(ApprovalWorld::Unspecified, "ワールド指定なし");
+            continue;
+        };
+        let name = row.report.world_name().unwrap_or(id);
+        names
+            .entry(ApprovalWorld::World(id.to_owned()))
+            .and_modify(|old| {
+                if *old == id || (name != id && name < *old) {
+                    *old = name;
+                }
+            })
+            .or_insert(name);
+    }
+
+    let mut options: Vec<_> = names
+        .into_iter()
+        .map(|(world, name)| (world, name.to_owned()))
+        .collect();
+    options.sort_by_cached_key(|(world, name)| {
+        (world == &ApprovalWorld::Unspecified, name.to_lowercase())
+    });
+    options
+}
+
 fn approved_section(
     snapshot: Signal<Snapshot>,
     filter: Signal<ApprovedFilter>,
+    world_selection: Signal<Option<ApprovalWorld>>,
     send: Sender<Command>,
 ) -> Div {
+    let options = memo(move || snapshot.with(|state| approval_world_options(&state.approved)));
+    let chosen_world = memo(move || {
+        let selection = world_selection.get();
+        let options = options.get();
+        selection
+            .filter(|world| options.iter().any(|(option, _)| option == world))
+            .or_else(|| options.first().map(|(world, _)| world.clone()))
+    });
+
     card()
         .gap(8.0_f32)
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(10.0_f32)
                 .child(label("承認済み対象"))
@@ -641,8 +700,30 @@ fn approved_section(
                     vec![
                         (ApprovedFilter::CurrentWorld, "今いるワールド".into()),
                         (ApprovedFilter::All, "すべて".into()),
-                        (ApprovedFilter::Other, "その他すべて".into()),
+                        (ApprovedFilter::Choose, "えらぶ".into()),
                     ],
+                ))
+                .child(show(
+                    move || filter.get() == ApprovedFilter::Choose,
+                    move || {
+                        dyn_view(move || {
+                            let options = options.get();
+                            if options.is_empty() {
+                                return div().child(text("選べるワールドがありません"));
+                            }
+                            select(
+                                Binding::new(
+                                    move || chosen_world.get(),
+                                    move |world| world_selection.set(world),
+                                ),
+                                options
+                                    .into_iter()
+                                    .map(|(world, name)| (Some(world), name))
+                                    .collect(),
+                            )
+                            .access(|a| a.label("ワールドを選ぶ"))
+                        })
+                    },
                 )),
         )
         .child(label("ユーザー承認済み"))
@@ -650,6 +731,7 @@ fn approved_section(
             snapshot,
             ApprovalSource::User,
             filter,
+            chosen_world,
             send.clone(),
         ))
         .child(label("同梱の承認済み対象"))
@@ -657,6 +739,7 @@ fn approved_section(
             snapshot,
             ApprovalSource::Bundled,
             filter,
+            chosen_world,
             send,
         ))
 }
@@ -665,12 +748,16 @@ fn approved_list(
     snapshot: Signal<Snapshot>,
     source: ApprovalSource,
     filter: Signal<ApprovedFilter>,
+    chosen_world: Memo<Option<ApprovalWorld>>,
     send: Sender<Command>,
 ) -> impl IntoView {
     for_each(
         move || {
             let filter = filter.get();
-            snapshot.with(|s| {
+            let world = (filter == ApprovedFilter::Choose)
+                .then(|| chosen_world.get())
+                .flatten();
+            let mut rows = snapshot.with(|s| {
                 s.approved
                     .iter()
                     .filter(|row| {
@@ -678,12 +765,25 @@ fn approved_list(
                             && match filter {
                                 ApprovedFilter::CurrentWorld => row.current_world,
                                 ApprovedFilter::All => true,
-                                ApprovedFilter::Other => !row.current_world,
+                                ApprovedFilter::Choose => world
+                                    .as_ref()
+                                    .is_some_and(|world| world.matches(&row.report)),
                             }
                     })
                     .cloned()
                     .collect::<Vec<_>>()
-            })
+            });
+
+            if filter == ApprovedFilter::All {
+                rows.sort_by_cached_key(|row| {
+                    (
+                        row.report.world_id().is_none(),
+                        row.report.world_name().map(str::to_lowercase),
+                        row.report.name.clone(),
+                    )
+                });
+            }
+            rows
         },
         |row| {
             (
@@ -871,32 +971,40 @@ mod tests {
     }
 
     #[test]
-    fn approval_filter_updates_both_lists() {
+    fn approval_filter_sorts_all_rows_and_selects_one_world_in_both_lists() {
         let (send, _receive) = mpsc::channel();
-        let mut filter_handle = None;
+        let mut handles = None;
+        let zulu = "wrld_11111111-1111-1111-1111-111111111111";
+        let alpha = "wrld_22222222-2222-2222-2222-222222222222";
         let mut ui = Ui::new(|| {
             let approved = [
-                (ApprovalSource::User, true, "User current"),
-                (ApprovalSource::User, false, "User other"),
-                (ApprovalSource::Bundled, true, "Bundled current"),
-                (ApprovalSource::Bundled, false, "Bundled other"),
+                (ApprovalSource::User, Some((zulu, "Zulu user"))),
+                (ApprovalSource::User, Some((alpha, "Alpha user"))),
+                (ApprovalSource::User, None),
+                (ApprovalSource::Bundled, Some((zulu, "Zulu bundled"))),
+                (ApprovalSource::Bundled, Some((alpha, "Alpha bundled"))),
             ]
             .into_iter()
             .enumerate()
-            .map(|(index, (source, current_world, world))| ApprovedRow {
-                generation: 0,
-                source,
-                report: Report::parse(
-                    &format!("quad-{index}.conf"),
-                    &format!(
-                        "# Plane analysis report\n# Shape: Unity Quad\n# VS SHA-1: {}\n# PS SHA-1: {}\n\
-                         # Geometry SHA-1: {}\n# Planar triangles: 2 / 2\n# VRChat World Name: {world}\n",
-                        "a".repeat(40), "b".repeat(40), "c".repeat(40),
-                    ),
-                ).unwrap(),
-                current_world,
-                can_hide: false,
-                hidden: false,
+            .map(|(index, (source, world))| {
+                let mut text = format!(
+                    "# Plane analysis report\n# Shape: Unity Quad\n# VS SHA-1: {}\n# PS SHA-1: {}\n\
+                     # Geometry SHA-1: {}\n# Planar triangles: 2 / 2\n",
+                    "a".repeat(40), "b".repeat(40), "c".repeat(40),
+                );
+                if let Some((id, name)) = world {
+                    text.push_str(&format!(
+                        "# VRChat World Name: {name}\n# VRChat World URL: https://vrchat.com/home/world/{id}/info\n"
+                    ));
+                }
+                ApprovedRow {
+                    generation: 0,
+                    source,
+                    report: Report::parse(&format!("quad-{index}.conf"), &text).unwrap(),
+                    current_world: world.is_some_and(|(id, _)| id == zulu),
+                    can_hide: false,
+                    hidden: false,
+                }
             })
             .collect();
             let snapshot = signal(Snapshot {
@@ -904,30 +1012,56 @@ mod tests {
                 ..Snapshot::default()
             });
             let filter = signal(ApprovedFilter::CurrentWorld);
-            filter_handle = Some(filter);
-            approved_section(snapshot, filter, send)
+            let selection = signal(None);
+            handles = Some((filter, selection));
+            approved_section(snapshot, filter, selection, send)
         });
-        let filter = filter_handle.unwrap();
-        for (mode, current, other) in [
-            (ApprovedFilter::CurrentWorld, true, false),
-            (ApprovedFilter::All, true, true),
-            (ApprovedFilter::Other, false, true),
-        ] {
-            filter.set(mode);
-            ui.update();
+        ui.handle_event(WindowEvent::Resized {
+            size: SizeI::new(1120, 980),
+            scale: Scale::ONE,
+        });
+
+        let (filter, selection) = handles.unwrap();
+        let find = |label: &str| {
             with_doc(|doc| {
-                for (label, visible) in [
-                    ("User current", current),
-                    ("Bundled current", current),
-                    ("User other", other),
-                    ("Bundled other", other),
-                ] {
-                    assert_eq!(doc.nodes.iter().any(
-                        |(_, node)| matches!(&node.kind, NodeKind::Text(text) if text.text == label)
-                    ), visible, "{label}");
-                }
-            });
-        }
+                doc.nodes.iter().find_map(|(id, node)| match &node.kind {
+                    NodeKind::Text(text) if text.text == label => doc.window_rect(id),
+                    _ => None,
+                })
+            })
+        };
+        let count_selects = || {
+            with_doc(|doc| {
+                doc.nodes
+                    .iter()
+                    .filter(
+                        |(_, node)| matches!(&node.kind, NodeKind::Text(text) if text.text == "▾"),
+                    )
+                    .count()
+            })
+        };
+
+        ui.update();
+        assert_eq!(count_selects(), 1);
+        assert!(find("Zulu user").is_some() && find("Zulu bundled").is_some());
+        assert!(find("Alpha user").is_none() && find("Alpha bundled").is_none());
+
+        filter.set(ApprovedFilter::All);
+        ui.update();
+        assert_eq!(count_selects(), 1);
+        assert!(find("Alpha user").unwrap().y < find("Zulu user").unwrap().y);
+        assert!(find("Alpha bundled").unwrap().y < find("Zulu bundled").unwrap().y);
+        assert!(find("ワールド指定なし").is_some());
+
+        filter.set(ApprovedFilter::Choose);
+        ui.update();
+        assert_eq!(count_selects(), 2);
+        assert!(find("Alpha user").is_some() && find("Alpha bundled").is_some());
+        assert!(find("Zulu user").is_none() && find("Zulu bundled").is_none());
+        selection.set(Some(ApprovalWorld::World(zulu.into())));
+        ui.update();
+        assert!(find("Zulu user").is_some() && find("Zulu bundled").is_some());
+        assert!(find("Alpha user").is_none() && find("Alpha bundled").is_none());
     }
 
     #[test]

@@ -230,8 +230,14 @@ impl Report {
         })
     }
 
+    pub fn world_id(&self) -> Option<&str> {
+        self.world_id.as_deref()
+    }
+
     pub fn world_name(&self) -> Option<&str> {
-        field(&self.text, "# VRChat World Name:").or(self.world_id.as_deref())
+        field(&self.text, "# VRChat World Name:")
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.world_id())
     }
 
     pub fn for_world(&self, world: Option<&World>) -> bool {
