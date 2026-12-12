@@ -89,3 +89,7 @@ cargo run --locked --no-default-features -- --dfr-settings reset
 - Manager は `/dev/shm/vrchat_qs/control` を原子的に更新します。1 行は `RSQS1 <enabled:0|1> <analysis:0|1|2> <distance:0|1> <session-id>` です。DXVK は約100 msごとに確認し、更新が3秒途切れると管理セッションを無効にします。
 - 各セッションの `profiles` には `V`（分割対象）または `H`（一時非表示）に続けて既存の Plane analysis report の本文を置き、レコードの末尾にバイト `0x1e` を付けます。DXVK は解析が無効なら `H` を無視します。
 - DXVK は解析中に同じセッションの `suggestion/` に既存形式のレポートを返します。この IPC 領域はメモリ上にあり、Manager がセッション切り替え時に破棄します。Wine/Proton では DXVK が同じ領域を `Z:\dev\shm\vrchat_qs` として開きます。
+
+## ライセンス
+
+rs-patches-manager は GNU Affero General Public License v3.0（`AGPL-3.0-only`）で公開します。 [ライセンス本文](LICENSE)
