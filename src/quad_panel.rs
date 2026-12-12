@@ -17,7 +17,7 @@ pub enum Command {
     Settings(Settings),
     SetHidden(String, bool),
     Exclude(String),
-    Batch(u64, BatchAction),
+    Batch(BatchAction, Vec<String>),
     HideApproved(u64, ApprovalSource, String),
     Approve(String),
     SaveSizes(String, String, String),
@@ -34,8 +34,6 @@ pub enum BatchAction {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Snapshot {
     status: String,
-    generation: u64,
-    has_hidden: bool,
     analysis_status: AnalysisStatus,
     candidates: Vec<(String, Report, bool)>,
     approved: Vec<ApprovedRow>,
@@ -71,6 +69,34 @@ fn exclude_candidate(
 ) {
     excluded.insert(report.name.clone());
     hidden.remove(report.draw_key());
+}
+
+fn apply_candidate_batch<'a>(
+    action: BatchAction,
+    reports: impl Iterator<Item = &'a Report>,
+    hidden: &mut BTreeMap<String, Report>,
+    excluded: &mut BTreeSet<String>,
+) {
+    match action {
+        BatchAction::ExcludeHidden => {
+            let selected: Vec<_> = reports
+                .filter(|report| hidden.contains_key(report.draw_key()))
+                .collect();
+            for report in selected {
+                exclude_candidate(excluded, hidden, report);
+            }
+        }
+        BatchAction::HideAll => {
+            for report in reports {
+                hidden.insert(report.draw_key().to_owned(), report.clone());
+            }
+        }
+        BatchAction::RestoreAll => {
+            for report in reports {
+                hidden.remove(report.draw_key());
+            }
+        }
+    }
 }
 
 fn refresh_suggestions(
@@ -145,25 +171,14 @@ pub fn panel() -> (Div, Sender<Command>) {
                             exclude_candidate(&mut excluded, &mut hidden, report);
                         }
                     }
-                    Ok(Command::Batch(row_generation, action)) => {
-                        if row_generation == generation && analysis_status.is_active() {
-                            match action {
-                                BatchAction::ExcludeHidden => {
-                                    let hidden_candidates: Vec<_> = suggestions
-                                        .values()
-                                        .filter(|report| hidden.contains_key(report.draw_key()))
-                                        .collect();
-                                    for report in hidden_candidates {
-                                        exclude_candidate(&mut excluded, &mut hidden, report);
-                                    }
-                                }
-                                BatchAction::HideAll => {
-                                    for report in suggestions.values() {
-                                        hidden.insert(report.draw_key().to_owned(), report.clone());
-                                    }
-                                }
-                                BatchAction::RestoreAll => hidden.clear(),
-                            }
+                    Ok(Command::Batch(action, keys)) => {
+                        if analysis_status.is_active() {
+                            apply_candidate_batch(
+                                action,
+                                keys.iter().filter_map(|key| suggestions.get(key)),
+                                &mut hidden,
+                                &mut excluded,
+                            );
                         }
                     }
                     Ok(Command::HideApproved(row_generation, source, name)) => {
@@ -222,7 +237,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                 if result.is_ok() && analysis_status.is_active() {
                     let reports = ipc.suggestions(|report| {
                         !excluded.contains(&report.name)
-                            && !targets.has_user_approval(report, world.as_ref())
+                            && !targets.has_approval(report, world.as_ref())
                     })?;
                     refresh_suggestions(
                         &mut suggestions,
@@ -259,8 +274,6 @@ pub fn panel() -> (Div, Sender<Command>) {
                 }
                 let next = Snapshot {
                     analysis_status,
-                    generation,
-                    has_hidden: !hidden.is_empty(),
                     status: match result {
                         Ok(()) => feedback.as_ref().map_or_else(
                             || format!("IPC で送信した再分割対象 {send_count} 件"),
@@ -372,19 +385,20 @@ fn candidate_details(
                 snapshot.with(|state| {
                     !state.analysis_status.is_active()
                         || !match action {
-                            BatchAction::ExcludeHidden => {
+                            BatchAction::ExcludeHidden | BatchAction::RestoreAll => {
                                 state.candidates.iter().any(|(_, _, hidden)| *hidden)
                             }
                             BatchAction::HideAll => {
                                 state.candidates.iter().any(|(_, _, hidden)| !hidden)
                             }
-                            BatchAction::RestoreAll => state.has_hidden,
                         }
                 })
             })
             .on_click(move |_| {
-                let generation = snapshot.with_untracked(|s| s.generation);
-                let _ = send.send(Command::Batch(generation, action));
+                let keys = snapshot.with_untracked(|s| {
+                    s.candidates.iter().map(|(key, _, _)| key.clone()).collect()
+                });
+                let _ = send.send(Command::Batch(action, keys));
             })
     };
 
@@ -398,7 +412,7 @@ fn candidate_details(
             BatchAction::ExcludeHidden,
         ))
         .child(batch("候補をすべて Hide", BatchAction::HideAll))
-        .child(batch("すべての Hide を解除", BatchAction::RestoreAll))
+        .child(batch("候補の Hide をすべて解除", BatchAction::RestoreAll))
         .child(label("選択中の候補"))
         .child(
             div()
@@ -802,6 +816,42 @@ mod tests {
     }
 
     #[test]
+    fn batch_hide_and_restore_preserve_individually_hidden_approvals() {
+        let temp = tempfile::tempdir().unwrap();
+        let targets = Targets::load(&temp.path().join("config.json")).unwrap();
+        let mut reports = targets.approved();
+        let (_, approved) = reports.next().unwrap();
+        let (_, candidate) = reports
+            .find(|(_, report)| report.draw_key() != approved.draw_key())
+            .unwrap();
+        let mut hidden = BTreeMap::new();
+        let mut excluded = BTreeSet::new();
+
+        apply_candidate_batch(
+            BatchAction::HideAll,
+            std::iter::once(candidate),
+            &mut hidden,
+            &mut excluded,
+        );
+        assert_eq!(
+            hidden.keys().map(String::as_str).collect::<Vec<_>>(),
+            [candidate.draw_key()]
+        );
+
+        toggle_hide(&mut hidden, approved);
+        apply_candidate_batch(
+            BatchAction::RestoreAll,
+            std::iter::once(candidate),
+            &mut hidden,
+            &mut excluded,
+        );
+        assert_eq!(
+            hidden.keys().map(String::as_str).collect::<Vec<_>>(),
+            [approved.draw_key()]
+        );
+    }
+
+    #[test]
     fn approval_filter_updates_both_lists() {
         let (send, _receive) = mpsc::channel();
         let mut filter_handle = None;
@@ -879,7 +929,6 @@ mod tests {
         let mut snapshot_handle = None;
         let mut ui = Ui::new(|| {
             let snapshot = signal(Snapshot {
-                generation: 3,
                 analysis_status: AnalysisStatus::Active(Analysis::Full),
                 candidates: vec![("3:quad-local.conf".into(), report.clone(), false)],
                 ..Snapshot::default()
@@ -954,7 +1003,7 @@ mod tests {
         click(&mut ui, rect("候補をすべて Hide"));
         assert!(matches!(
             receive.try_recv(),
-            Ok(Command::Batch(3, BatchAction::HideAll))
+            Ok(Command::Batch(BatchAction::HideAll, keys)) if keys == ["3:quad-local.conf"]
         ));
         click(&mut ui, rect("承認に移動"));
         assert!(

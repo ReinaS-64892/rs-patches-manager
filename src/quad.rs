@@ -376,14 +376,11 @@ impl Targets {
         Ok(())
     }
 
-    pub fn has_user_approval(&self, report: &Report, world: Option<&World>) -> bool {
-        let name = world.filter(|world| valid_world(&world.id)).map_or_else(
-            || report.name.clone(),
-            |world| format!("{}-{}", world.id, report.name),
-        );
-        self.user
+    pub fn has_approval(&self, report: &Report, world: Option<&World>) -> bool {
+        self.bundled
             .iter()
-            .any(|item| item.name == name || (item.world_id.is_none() && item.name == report.name))
+            .chain(&self.user)
+            .any(|approved| approved.for_world(world) && approved.draw_key() == report.draw_key())
     }
 
     pub fn update_user_sizes(
@@ -710,10 +707,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [6, 6, 6]
         );
-        assert!(!targets.has_user_approval(&report, Some(&world)));
         targets.approve(&report, Some(&world))?;
-        assert!(targets.has_user_approval(&report, Some(&world)));
-        assert!(!targets.has_user_approval(&report, None));
 
         let name = targets.user[0].name.clone();
         assert!(targets.update_user_sizes(&name, "-10", "7.5").is_err());
@@ -726,6 +720,38 @@ mod tests {
         assert_eq!(reloaded.user[0].world_name(), world.name.as_deref());
         assert_eq!(reloaded.user[0].manual_sizes(), ("1200", "7.5"));
         assert_eq!(reloaded.user[0].measured_size(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn recognizes_bundled_and_user_approvals_by_draw_in_their_world() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut targets = Targets::load(&tmp.path().join("config.json"))?;
+        let bundled = targets
+            .bundled
+            .iter()
+            .find(|report| report.world_id.is_some())
+            .unwrap()
+            .clone();
+        let world = World {
+            id: bundled.world_id.clone().unwrap(),
+            name: None,
+        };
+        let candidate = Report::parse("renamed-bundled.conf", &bundled.text)?;
+        assert!(targets.has_approval(&candidate, Some(&world)));
+
+        let user = Report::parse(
+            "user.conf",
+            &bundled.text.replace(
+                field(&bundled.text, "# VS SHA-1:").unwrap(),
+                &"f".repeat(40),
+            ),
+        )?;
+        assert!(!targets.has_approval(&user, Some(&world)));
+        targets.approve(&user, Some(&world))?;
+        let renamed = Report::parse("renamed-user.conf", &user.text)?;
+        assert!(targets.has_approval(&renamed, Some(&world)));
+        assert!(!targets.has_approval(&renamed, None));
         Ok(())
     }
 
