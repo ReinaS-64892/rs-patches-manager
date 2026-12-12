@@ -74,19 +74,18 @@ cargo run --locked --no-default-features -- --dfr-settings reset
 
 ## DXVK-Quad subdivision
 
-「Quad subdivision を有効にする」で実行中の機能全体を切り替えます。解析は「無効」「Primitive」「Full」から選び、距離分割は別に切り替えます。ワールド固有の承認済み対象は、そのワールドのログを検出したときに送信します。解析が無効で、現在のワールドに分割対象がない間は DXVK の QS 処理も無効になります。
+Steam の起動オプションに `DXVK_QS_ANALYSIS=1 %command%` を設定して VRChat を起動すると、解析が有効になります。`DXVK_QS_ANALYSIS=0` で無効にできます。Manager は DXVK から受け取った現在の解析状態を表示し、解析中は「Primitive」と「Full」を切り替えられます。「Quad subdivision を有効にする」と「距離に応じて再分割する」は距離分割を制御します。ワールド固有の承認済み対象は、そのワールドのログを検出したときに送信します。
 
 解析で届いた候補は、形状を特定するために一時的に非表示にできます。「承認して保存」を押した候補だけが `config.json` と同じ場所の `quad-subdivision-verified-target/` に DXVK 互換の `.conf` として保存されます。ワールドが分かる場合は、その名前と URL を追記します。同梱の `assets/quad-subdivision/verified-target/` とユーザー側を起動時に読み、同じ対象にユーザー側の手動サイズがあれば、その設定を優先します。
 
-「承認済み対象」には同梱分とユーザー保存分が表示されます。初期表示の「今いるワールド」では参加中のワールドに紐づく対象に絞ります。「すべて」では全件、「その他すべて」では別のワールドやワールド指定なしの対象を表示します。QS と解析を有効にして、現在のワールドの対象を「一時非表示に移す」と、IPC の再分割対象から外れて debug-hide 対象になります。「承認済みに戻す」で再分割対象に戻ります。保存済みのレポートはそのままで、ワールド移動や解析モードの変更で一時非表示は解除されます。
+「承認済み対象」には同梱分とユーザー保存分が表示されます。初期表示の「今いるワールド」では参加中のワールドに紐づく対象に絞ります。「すべて」では全件、「その他すべて」では別のワールドやワールド指定なしの対象を表示します。解析中に現在のワールドの対象を「一時非表示に移す」と、IPC の再分割対象から外れて debug-hide 対象になります。「承認済みに戻す」で再分割対象に戻ります。保存済みのレポートはそのままで、ワールド移動やセッションの終了で一時非表示は解除されます。
 
 「IPC で送信した再分割対象」は Manager 側の送信数です。DXVK 側の読み込みはログの `profiles reloaded, verified`、実際の置換は `quad distance: using`、照合後の見送り理由は `skipped verified draw` で確認できます。
 
-無効中に DXVK は QS 用の頂点データやシェーダー情報を記録しません。すでに作成済みの素材を対象にする場合は、QS を有効にしてからワールドを再読み込みしてください。
+### IPC v2
 
-### IPC v1
-
-- Manager は `/dev/shm/vrchat_qs/control` を原子的に更新します。1 行は `RSQS1 <enabled:0|1> <analysis:0|1|2> <distance:0|1> <session-id>` です。DXVK は約100 msごとに確認し、更新が3秒途切れると管理セッションを無効にします。
+- Manager は `/dev/shm/vrchat_qs/control` を原子的に更新します。1 行は `RSQS2 <mode:1|2> <distance:0|1> <session-id>` です。1 は primitive、2 は full です。DXVK は約100 msごとに確認し、更新が3秒途切れると Manager の距離分割とプロファイルを解除します。
+- DXVK はセッションの `analysis-status` に `RSQS2 <mode:0|1|2>` を返します。0 は無効、1 と 2 は現在のモードです。Manager は応答が3秒以上古くなると待機中と表示します。
 - 各セッションの `profiles` には `V`（分割対象）または `H`（一時非表示）に続けて既存の Plane analysis report の本文を置き、レコードの末尾にバイト `0x1e` を付けます。DXVK は解析が無効なら `H` を無視します。
 - DXVK は解析中に同じセッションの `suggestion/` に既存形式のレポートを返します。この IPC 領域はメモリ上にあり、Manager がセッション切り替え時に破棄します。Wine/Proton では DXVK が同じ領域を `Z:\dev\shm\vrchat_qs` として開きます。
 

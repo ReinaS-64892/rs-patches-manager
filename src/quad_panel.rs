@@ -8,7 +8,7 @@ use anti_webui::core::channel::ui_channel;
 use anti_webui::prelude::*;
 use rs_patches_manager::config;
 use rs_patches_manager::quad::{
-    Analysis, ApprovalSource, IPC_ROOT, Ipc, Report, Settings, Targets,
+    Analysis, AnalysisStatus, ApprovalSource, IPC_ROOT, Ipc, Report, Settings, Targets,
 };
 use rs_patches_manager::world::World;
 
@@ -24,6 +24,7 @@ pub enum Command {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Snapshot {
     status: String,
+    analysis_status: AnalysisStatus,
     candidates: Vec<(String, Report, bool)>,
     approved: Vec<ApprovedRow>,
 }
@@ -72,6 +73,7 @@ pub fn panel() -> (Div, Sender<Command>) {
             let mut generation = 0u64;
             let mut previous = Snapshot::default();
             loop {
+                let analysis_status = ipc.analysis_status();
                 let mut status = None;
                 let mut reset = false;
                 match receive.recv_timeout(Duration::from_millis(200)) {
@@ -81,13 +83,10 @@ pub fn panel() -> (Div, Sender<Command>) {
                         world = next;
                     }
                     Ok(Command::Settings(next)) => {
-                        reset =
-                            settings.enabled != next.enabled || settings.analysis != next.analysis;
                         settings = next;
                     }
                     Ok(Command::Hide(key)) => {
-                        if settings.enabled
-                            && settings.analysis != Analysis::Off
+                        if analysis_status.is_active()
                             && let Some(report) = suggestions.get(&key)
                         {
                             toggle_hide(&mut hidden, report);
@@ -95,8 +94,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                     }
                     Ok(Command::HideApproved(row_generation, source, name)) => {
                         if row_generation == generation
-                            && settings.enabled
-                            && settings.analysis != Analysis::Off
+                            && analysis_status.is_active()
                             && let Some((_, report)) =
                                 targets.approved().find(|(origin, report)| {
                                     *origin == source
@@ -135,10 +133,15 @@ pub fn panel() -> (Div, Sender<Command>) {
                     suggestions.clear();
                     ipc.reset_session();
                 }
+                let analysis_status = ipc.analysis_status();
+                if !analysis_status.is_active() {
+                    hidden.clear();
+                    suggestions.clear();
+                }
                 let active = targets.active(world.as_ref());
                 let debug_hide: Vec<_> = hidden.values().cloned().collect();
-                let result = ipc.publish(settings, &active, &debug_hide);
-                if result.is_ok() && settings.enabled && settings.analysis != Analysis::Off {
+                let result = ipc.publish(settings, &active, &debug_hide, analysis_status);
+                if result.is_ok() && analysis_status.is_active() {
                     suggestions = ipc
                         .suggestions()?
                         .into_iter()
@@ -163,15 +166,14 @@ pub fn panel() -> (Div, Sender<Command>) {
                             source,
                             report: report.clone(),
                             current_world: report.matches_world(world.as_ref()),
-                            can_hide: applicable
-                                && settings.enabled
-                                && settings.analysis != Analysis::Off,
+                            can_hide: applicable && analysis_status.is_active(),
                             hidden: applicable && hidden.contains_key(report.draw_key()),
                         }
                     })
                     .collect();
                 approved_rows.sort_by_key(|row| !row.current_world);
                 let next = Snapshot {
+                    analysis_status,
                     status: status.unwrap_or_else(|| match result {
                         Ok(()) => format!("IPC で送信した再分割対象 {send_count} 件"),
                         Err(error) => format!("QS IPC を更新できませんでした ({error})"),
@@ -230,14 +232,23 @@ pub fn panel() -> (Div, Sender<Command>) {
                     .gap(12.0_f32)
                     .child(checkbox(enabled, "Quad subdivision を有効にする"))
                     .child(checkbox(distance, "距離に応じて再分割する"))
-                    .child(label("解析モード"))
-                    .child(select(
-                        analysis,
-                        vec![
-                            (Analysis::Off, "無効".into()),
-                            (Analysis::Primitive, "Primitive".into()),
-                            (Analysis::Full, "Full".into()),
-                        ],
+                    .child(text(move || match snapshot.get().analysis_status {
+                        AnalysisStatus::Waiting => "解析状態を待機中",
+                        AnalysisStatus::Disabled => "解析は無効 (DXVK_QS_ANALYSIS=1 で起動)",
+                        AnalysisStatus::Active(Analysis::Primitive) => "解析中 (Primitive)",
+                        AnalysisStatus::Active(Analysis::Full) => "解析中 (Full)",
+                    }))
+                    .child(show(
+                        move || snapshot.get().analysis_status.is_active(),
+                        move || {
+                            select(
+                                analysis,
+                                vec![
+                                    (Analysis::Primitive, "Primitive".into()),
+                                    (Analysis::Full, "Full".into()),
+                                ],
+                            )
+                        },
                     ))
                     .child(text(move || snapshot.get().status))
                     .child(label("承認済み対象"))
@@ -250,8 +261,8 @@ pub fn panel() -> (Div, Sender<Command>) {
                         ],
                     ))
                     .child(show(
-                        move || !enabled.get() || analysis.get() == Analysis::Off,
-                        move || text("一時非表示は QS を有効にして解析モードを選ぶと使えます。"),
+                        move || !snapshot.get().analysis_status.is_active(),
+                        move || text("一時非表示は解析中に使えます。"),
                     ))
                     .child(for_each(
                         move || {

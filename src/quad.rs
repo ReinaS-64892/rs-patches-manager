@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tempfile::{NamedTempFile, TempDir};
 
@@ -18,7 +19,6 @@ include!(concat!(env!("OUT_DIR"), "/quad_targets.rs"));
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Analysis {
     #[default]
-    Off,
     Primitive,
     Full,
 }
@@ -26,10 +26,23 @@ pub enum Analysis {
 impl Analysis {
     fn wire(self) -> u8 {
         match self {
-            Self::Off => 0,
             Self::Primitive => 1,
             Self::Full => 2,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnalysisStatus {
+    #[default]
+    Waiting,
+    Disabled,
+    Active(Analysis),
+}
+
+impl AnalysisStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Active(_))
     }
 }
 
@@ -44,7 +57,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: true,
-            analysis: Analysis::Off,
+            analysis: Analysis::Primitive,
             distance: true,
         }
     }
@@ -400,6 +413,7 @@ impl Ipc {
         settings: Settings,
         targets: &[&Report],
         hidden: &[Report],
+        analysis_status: AnalysisStatus,
     ) -> io::Result<()> {
         if self.session.is_none() {
             let session = tempfile::Builder::new()
@@ -409,7 +423,7 @@ impl Ipc {
             self.session = Some(session);
         }
         let session = self.session.as_ref().unwrap().path();
-        let hidden = if settings.enabled && settings.analysis != Analysis::Off {
+        let hidden = if analysis_status.is_active() {
             hidden
         } else {
             &[]
@@ -441,16 +455,43 @@ impl Ipc {
             atomic_file(&profile_path, &profiles)?;
             self.sent_profiles = profiles;
         }
-        let enabled = settings.enabled
-            && (settings.analysis != Analysis::Off || settings.distance && has_targets);
         let control = format!(
-            "RSQS1 {} {} {} {}\n",
-            u8::from(enabled),
+            "RSQS2 {} {} {}\n",
             settings.analysis.wire(),
-            u8::from(settings.distance),
+            u8::from(settings.enabled && settings.distance && has_targets),
             session.file_name().unwrap().to_string_lossy()
         );
         atomic_file(&self.root.join("control"), control.as_bytes())
+    }
+
+    pub fn analysis_status(&self) -> AnalysisStatus {
+        let Some(session) = &self.session else {
+            return AnalysisStatus::Waiting;
+        };
+        let path = session.path().join("analysis-status");
+        let Ok(file) = File::open(path) else {
+            return AnalysisStatus::Waiting;
+        };
+        if !file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age <= Duration::from_secs(3))
+        {
+            return AnalysisStatus::Waiting;
+        }
+
+        let mut status = String::new();
+        if file.take(16).read_to_string(&mut status).is_err() {
+            return AnalysisStatus::Waiting;
+        }
+        match status.trim_end() {
+            "RSQS2 0" => AnalysisStatus::Disabled,
+            "RSQS2 1" => AnalysisStatus::Active(Analysis::Primitive),
+            "RSQS2 2" => AnalysisStatus::Active(Analysis::Full),
+            _ => AnalysisStatus::Waiting,
+        }
     }
 
     pub fn suggestions(&self) -> io::Result<Vec<Report>> {
@@ -520,8 +561,13 @@ mod tests {
         assert!(Ipc::open(&root).is_err());
         let targets = Targets::load(&tmp.path().join("config.json"))?;
         let report = &targets.bundled[0];
-        ipc.publish(Settings::default(), &[], std::slice::from_ref(report))?;
-        assert!(fs::read_to_string(root.join("control"))?.starts_with("RSQS1 0 0 1 "));
+        ipc.publish(
+            Settings::default(),
+            &[],
+            std::slice::from_ref(report),
+            AnalysisStatus::Waiting,
+        )?;
+        assert!(fs::read_to_string(root.join("control"))?.starts_with("RSQS2 1 0 "));
         let path = ipc.session.as_ref().unwrap().path();
         assert!(fs::read(path.join("profiles"))?.is_empty());
         fs::write(path.join("suggestion").join(&report.name), &report.text)?;
@@ -537,8 +583,9 @@ mod tests {
             settings,
             &[&targets.bundled[1]],
             std::slice::from_ref(report),
+            AnalysisStatus::Active(Analysis::Primitive),
         )?;
-        assert!(fs::read_to_string(root.join("control"))?.starts_with("RSQS1 1 1 0 "));
+        assert!(fs::read_to_string(root.join("control"))?.starts_with("RSQS2 1 0 "));
         let profiles = fs::read(ipc.session.as_ref().unwrap().path().join("profiles"))?;
         let mut records = profiles.split(|byte| *byte == 0x1e);
         assert_eq!(records.next().unwrap().first(), Some(&b'V'));
@@ -547,6 +594,33 @@ mod tests {
         assert!(ipc.suggestions()?.is_empty());
         drop(ipc);
         assert!(!root.join("control").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_only_fresh_analysis_status_for_the_current_session() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ipc = Ipc::open(&tmp.path().join("ipc"))?;
+        ipc.publish(Settings::default(), &[], &[], AnalysisStatus::Waiting)?;
+        let status = ipc.session.as_ref().unwrap().path().join("analysis-status");
+
+        assert_eq!(ipc.analysis_status(), AnalysisStatus::Waiting);
+        for (packet, expected) in [
+            ("RSQS1 1\n", AnalysisStatus::Waiting),
+            ("RSQS2 0\n", AnalysisStatus::Disabled),
+            ("RSQS2 1\n", AnalysisStatus::Active(Analysis::Primitive)),
+            ("RSQS2 2\n", AnalysisStatus::Active(Analysis::Full)),
+        ] {
+            fs::write(&status, packet)?;
+            assert_eq!(ipc.analysis_status(), expected);
+        }
+        OpenOptions::new().write(true).open(status)?.set_times(
+            fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(4)),
+        )?;
+        assert_eq!(ipc.analysis_status(), AnalysisStatus::Waiting);
+        ipc.reset_session();
+        assert_eq!(ipc.analysis_status(), AnalysisStatus::Waiting);
         Ok(())
     }
 
@@ -575,7 +649,12 @@ mod tests {
             analysis: Analysis::Full,
             ..Settings::default()
         };
-        ipc.publish(settings, &active, std::slice::from_ref(&bundled))?;
+        ipc.publish(
+            settings,
+            &active,
+            std::slice::from_ref(&bundled),
+            AnalysisStatus::Active(Analysis::Full),
+        )?;
         let path = ipc.session.as_ref().unwrap().path().join("profiles");
         let roles = |packet: &[u8]| {
             packet
@@ -584,7 +663,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(roles(&fs::read(&path)?), [b'V', b'H']);
-        ipc.publish(settings, &active, &[])?;
+        ipc.publish(
+            settings,
+            &active,
+            &[],
+            AnalysisStatus::Active(Analysis::Full),
+        )?;
         assert_eq!(roles(&fs::read(&path)?), [b'V', b'V']);
         assert_eq!(Targets::load(&config)?.user.len(), 1);
         Ok(())
