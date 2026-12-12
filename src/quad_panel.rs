@@ -541,7 +541,7 @@ fn candidate_grid(
                             .child(text("サイズ").w(SIZE_WIDTH))
                             .child(text("種別").w(SHAPE_WIDTH))
                             .child(text("VS-FS-GEOME").flex_1().min_w(HASH_WIDTH))
-                            .child(text("").w(EXCLUDE_WIDTH)),
+                            .child(text("候補外").w(EXCLUDE_WIDTH)),
                     )
                     .child(
                         div()
@@ -906,19 +906,24 @@ mod tests {
         let _ = ui.paint(Instant::now());
 
         fn rect(label: &str) -> anti_webui::core::geometry::RectI {
+            rect_below(label, i32::MIN)
+        }
+
+        fn rect_below(label: &str, top: i32) -> anti_webui::core::geometry::RectI {
             with_doc(|doc| {
                 doc.nodes
                     .iter()
-                    .find_map(|(id, node)| match &node.kind {
+                    .filter_map(|(id, node)| match &node.kind {
                         NodeKind::Text(text) if text.text == label => doc.window_rect(id),
                         _ => None,
                     })
+                    .filter(|rect| rect.y >= top)
+                    .min_by_key(|rect| rect.y)
                     .unwrap_or_else(|| panic!("missing rendered text: {label}"))
             })
         }
 
-        fn click(ui: &mut Ui, label: &str) {
-            let r = rect(label);
+        fn click(ui: &mut Ui, r: anti_webui::core::geometry::RectI) {
             let position = PointF::new(
                 r.x as f32 + r.width as f32 / 2.0,
                 r.y as f32 + r.height as f32 / 2.0,
@@ -944,22 +949,25 @@ mod tests {
         assert!(rect("サイズ不明").x < rect("Quad").x);
         assert!(rect("Quad").x < rect("aaaaaa-bbbbbb-cccccc").x);
         assert!(rect("aaaaaa-bbbbbb-cccccc").x < rect("候補外").x);
-        click(&mut ui, "aaaaaa-bbbbbb-cccccc");
+        click(&mut ui, rect("aaaaaa-bbbbbb-cccccc"));
         assert!(rect(&detail).x < rect("Hide").x);
-        click(&mut ui, "候補をすべて Hide");
+        click(&mut ui, rect("候補をすべて Hide"));
         assert!(matches!(
             receive.try_recv(),
             Ok(Command::Batch(3, BatchAction::HideAll))
         ));
-        click(&mut ui, "承認に移動");
+        click(&mut ui, rect("承認に移動"));
         assert!(
             matches!(receive.try_recv(), Ok(Command::Approve(key)) if key == "3:quad-local.conf")
         );
-        click(&mut ui, "候補外");
+        let header = rect("Hide");
+        let exclude_header = rect_below("候補外", header.y);
+        let exclude_button = rect_below("候補外", header.y + header.height);
+        assert!(exclude_header.y < exclude_button.y);
+        click(&mut ui, exclude_button);
         assert!(matches!(
             receive.try_recv(), Ok(Command::Exclude(key)) if key == "3:quad-local.conf"
         ));
-        let header = rect("Hide");
         let footer = rect("ユーザー承認済み");
         let snapshot = snapshot_handle.unwrap();
         snapshot.update(|state| {
@@ -1019,12 +1027,12 @@ mod tests {
         ui.update();
         assert_eq!(rect("ユーザー承認済み").y, footer.y + 80);
 
-        let right_column = rect("候補外").x;
+        let right_column = rect_below("候補外", header.y).x;
         ui.handle_event(WindowEvent::Resized {
             size: SizeI::new(1230, 760),
             scale: Scale::ONE,
         });
         ui.update();
-        assert!(rect("候補外").x > right_column);
+        assert!(rect_below("候補外", header.y).x > right_column);
     }
 }
