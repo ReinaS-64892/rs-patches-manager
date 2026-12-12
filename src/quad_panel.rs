@@ -73,6 +73,24 @@ fn exclude_candidate(
     hidden.remove(report.draw_key());
 }
 
+fn refresh_suggestions(
+    suggestions: &mut BTreeMap<String, Report>,
+    order: &mut Vec<String>,
+    generation: u64,
+    reports: Vec<Report>,
+) {
+    let mut next = BTreeMap::new();
+    for report in reports {
+        let key = format!("{generation}:{}", report.name);
+        if !suggestions.contains_key(&key) && !order.contains(&key) {
+            order.push(key.clone());
+        }
+        next.insert(key, report);
+    }
+    order.retain(|key| next.contains_key(key));
+    *suggestions = next;
+}
+
 pub fn panel() -> (Div, Sender<Command>) {
     let defaults = Settings::default();
     let enabled = signal(defaults.enabled);
@@ -92,6 +110,7 @@ pub fn panel() -> (Div, Sender<Command>) {
             let mut hidden = BTreeMap::new();
             let mut excluded = BTreeSet::new();
             let mut suggestions: BTreeMap<String, Report> = BTreeMap::new();
+            let mut suggestion_order = Vec::new();
             let mut generation = 0u64;
             let mut previous = Snapshot::default();
             let mut feedback = None;
@@ -189,6 +208,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                     hidden.clear();
                     excluded.clear();
                     suggestions.clear();
+                    suggestion_order.clear();
                     ipc.reset_session();
                 }
                 let analysis_status = ipc.analysis_status();
@@ -200,15 +220,16 @@ pub fn panel() -> (Div, Sender<Command>) {
                 let debug_hide: Vec<_> = hidden.values().cloned().collect();
                 let result = ipc.publish(settings, &active, &debug_hide, analysis_status);
                 if result.is_ok() && analysis_status.is_active() {
-                    suggestions = ipc
-                        .suggestions()?
-                        .into_iter()
-                        .filter(|report| {
-                            !excluded.contains(&report.name)
-                                && !targets.has_user_approval(report, world.as_ref())
-                        })
-                        .map(|report| (format!("{generation}:{}", report.name), report))
-                        .collect();
+                    let reports = ipc.suggestions(|report| {
+                        !excluded.contains(&report.name)
+                            && !targets.has_user_approval(report, world.as_ref())
+                    })?;
+                    refresh_suggestions(
+                        &mut suggestions,
+                        &mut suggestion_order,
+                        generation,
+                        reports,
+                    );
                 }
                 let send_count = if settings.enabled && settings.distance {
                     active
@@ -247,8 +268,9 @@ pub fn panel() -> (Div, Sender<Command>) {
                         ),
                         Err(error) => format!("QS IPC を更新できませんでした ({error})"),
                     },
-                    candidates: suggestions
+                    candidates: suggestion_order
                         .iter()
+                        .filter_map(|key| suggestions.get(key).map(|report| (key, report)))
                         .map(|(key, report)| {
                             (
                                 key.clone(),
@@ -717,6 +739,59 @@ mod tests {
     use anti_webui::core::geometry::{PointF, Scale, SizeI};
     use anti_webui::core::tree::{NodeKind, with_doc};
     use std::time::Instant;
+
+    #[test]
+    fn refresh_appends_new_suggestions_without_reordering_visible_rows() {
+        let report =
+            |name| {
+                Report::parse(
+            name,
+            &format!(
+                "# Plane analysis report\n# Shape: Unity Quad\n# VS SHA-1: {}\n# PS SHA-1: {}\n\
+                 # Geometry SHA-1: {}\n# Planar triangles: 2 / 2\n",
+                "a".repeat(40), "b".repeat(40), "c".repeat(40),
+            ),
+        ).unwrap()
+            };
+        let mut order = Vec::new();
+        let mut suggestions = BTreeMap::new();
+
+        refresh_suggestions(
+            &mut suggestions,
+            &mut order,
+            3,
+            vec![report("z-first.conf"), report("m-second.conf")],
+        );
+        refresh_suggestions(
+            &mut suggestions,
+            &mut order,
+            3,
+            vec![
+                report("a-third.conf"),
+                report("m-second.conf"),
+                report("z-first.conf"),
+            ],
+        );
+        assert_eq!(
+            order,
+            ["3:z-first.conf", "3:m-second.conf", "3:a-third.conf"]
+        );
+
+        refresh_suggestions(
+            &mut suggestions,
+            &mut order,
+            3,
+            vec![
+                report("a-third.conf"),
+                report("b-fourth.conf"),
+                report("z-first.conf"),
+            ],
+        );
+        assert_eq!(
+            order,
+            ["3:z-first.conf", "3:a-third.conf", "3:b-fourth.conf"]
+        );
+    }
 
     #[test]
     fn candidate_grid_selects_a_report_and_sends_row_and_batch_actions() {

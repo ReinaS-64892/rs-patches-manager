@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -286,36 +285,56 @@ fn atomic_file(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn read_reports(dir: &Path, limit: usize) -> io::Result<Vec<Report>> {
+fn read_reports(
+    dir: &Path,
+    limit: usize,
+    by_arrival: bool,
+    include: impl Fn(&Report) -> bool,
+) -> io::Result<Vec<Report>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
     };
-    let mut reports = BTreeMap::new();
+    let mut files = Vec::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             continue;
         }
-        let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|name| name.ends_with(".conf")) else {
+        let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
+        if !name.ends_with(".conf") {
+            continue;
+        }
+        let arrival = if by_arrival {
+            let metadata = entry.metadata()?;
+            Some((metadata.modified()?, metadata.ino()))
+        } else {
+            None
+        };
+        files.push((arrival, name, entry.path()));
+    }
+    files.sort_unstable();
+
+    let mut reports = Vec::new();
+    for (_, name, path) in files {
         let mut text = Vec::new();
-        File::open(entry.path())?
+        File::open(path)?
             .take((REPORT_LIMIT + 1) as u64)
             .read_to_end(&mut text)?;
         if let Ok(text) = std::str::from_utf8(&text)
-            && let Ok(report) = Report::parse(name, text)
+            && let Ok(report) = Report::parse(&name, text)
+            && include(&report)
         {
-            reports.insert(name.to_owned(), report);
+            reports.push(report);
             if reports.len() >= limit {
                 break;
             }
         }
     }
-    Ok(reports.into_values().collect())
+    Ok(reports)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,7 +356,7 @@ impl Targets {
             .iter()
             .map(|(name, text)| Report::parse(name, text))
             .collect::<io::Result<_>>()?;
-        let user = read_reports(&directory, usize::MAX)?;
+        let user = read_reports(&directory, usize::MAX, false, |_| true)?;
         Ok(Self {
             bundled,
             user,
@@ -559,9 +578,14 @@ impl Ipc {
         }
     }
 
-    pub fn suggestions(&self) -> io::Result<Vec<Report>> {
+    pub fn suggestions(&self, include: impl Fn(&Report) -> bool) -> io::Result<Vec<Report>> {
         self.session.as_ref().map_or(Ok(Vec::new()), |session| {
-            read_reports(&session.path().join("suggestion"), MAX_SUGGESTIONS)
+            read_reports(
+                &session.path().join("suggestion"),
+                MAX_SUGGESTIONS,
+                true,
+                include,
+            )
         })
     }
 }
@@ -636,7 +660,7 @@ mod tests {
         let path = ipc.session.as_ref().unwrap().path();
         assert!(fs::read(path.join("profiles"))?.is_empty());
         fs::write(path.join("suggestion").join(&report.name), &report.text)?;
-        assert_eq!(ipc.suggestions()?, [report.clone()]);
+        assert_eq!(ipc.suggestions(|_| true)?, [report.clone()]);
         assert!(!targets.directory.exists());
 
         let settings = Settings {
@@ -656,7 +680,7 @@ mod tests {
         assert_eq!(records.next().unwrap().first(), Some(&b'V'));
         assert_eq!(records.next().unwrap().first(), Some(&b'H'));
         ipc.reset_session();
-        assert!(ipc.suggestions()?.is_empty());
+        assert!(ipc.suggestions(|_| true)?.is_empty());
         drop(ipc);
         assert!(!root.join("control").exists());
         Ok(())
@@ -702,6 +726,32 @@ mod tests {
         assert_eq!(reloaded.user[0].world_name(), world.name.as_deref());
         assert_eq!(reloaded.user[0].manual_sizes(), ("1200", "7.5"));
         assert_eq!(reloaded.user[0].measured_size(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn orders_suggestions_from_the_same_poll_by_file_arrival() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ipc = Ipc::open(&tmp.path().join("ipc"))?;
+        ipc.publish(Settings::default(), &[], &[], AnalysisStatus::Waiting)?;
+        let directory = ipc.session.as_ref().unwrap().path().join("suggestion");
+        let targets = Targets::load(&tmp.path().join("config.json"))?;
+        let now = std::time::SystemTime::now();
+
+        for (name, age) in [("z-first.conf", 2), ("a-second.conf", 1)] {
+            let path = directory.join(name);
+            fs::write(&path, &targets.bundled[0].text)?;
+            File::options()
+                .write(true)
+                .open(path)?
+                .set_times(fs::FileTimes::new().set_modified(now - Duration::from_secs(age)))?;
+        }
+
+        let reports = ipc.suggestions(|_| true)?;
+        assert_eq!(
+            reports.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["z-first.conf", "a-second.conf"]
+        );
         Ok(())
     }
 
