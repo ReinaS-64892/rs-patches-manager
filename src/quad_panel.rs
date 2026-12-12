@@ -356,36 +356,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                 .child(candidate_details(snapshot, selected, send.clone()))
                 .child(candidate_grid(snapshot, selected, send.clone())),
         )
-        .child(
-            card()
-                .gap(8.0_f32)
-                .child(label("ユーザー承認済み"))
-                .child(approved_list(
-                    snapshot,
-                    ApprovalSource::User,
-                    approved_filter,
-                    send.clone(),
-                )),
-        )
-        .child(
-            card()
-                .gap(8.0_f32)
-                .child(label("同梱の承認済み対象"))
-                .child(select(
-                    approved_filter,
-                    vec![
-                        (ApprovedFilter::CurrentWorld, "今いるワールド".into()),
-                        (ApprovedFilter::All, "すべて".into()),
-                        (ApprovedFilter::Other, "その他すべて".into()),
-                    ],
-                ))
-                .child(approved_list(
-                    snapshot,
-                    ApprovalSource::Bundled,
-                    approved_filter,
-                    send.clone(),
-                )),
-        );
+        .child(approved_section(snapshot, approved_filter, send.clone()));
     (view, send)
 }
 
@@ -619,6 +590,44 @@ fn candidate_grid(
         )
 }
 
+fn approved_section(
+    snapshot: Signal<Snapshot>,
+    filter: Signal<ApprovedFilter>,
+    send: Sender<Command>,
+) -> Div {
+    card()
+        .gap(8.0_f32)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(10.0_f32)
+                .child(label("承認済み対象"))
+                .child(select(
+                    filter,
+                    vec![
+                        (ApprovedFilter::CurrentWorld, "今いるワールド".into()),
+                        (ApprovedFilter::All, "すべて".into()),
+                        (ApprovedFilter::Other, "その他すべて".into()),
+                    ],
+                )),
+        )
+        .child(label("ユーザー承認済み"))
+        .child(approved_list(
+            snapshot,
+            ApprovalSource::User,
+            filter,
+            send.clone(),
+        ))
+        .child(label("同梱の承認済み対象"))
+        .child(approved_list(
+            snapshot,
+            ApprovalSource::Bundled,
+            filter,
+            send,
+        ))
+}
+
 fn approved_list(
     snapshot: Signal<Snapshot>,
     source: ApprovalSource,
@@ -633,12 +642,11 @@ fn approved_list(
                     .iter()
                     .filter(|row| {
                         row.source == source
-                            && (source == ApprovalSource::User
-                                || match filter {
-                                    ApprovedFilter::CurrentWorld => row.current_world,
-                                    ApprovedFilter::All => true,
-                                    ApprovedFilter::Other => !row.current_world,
-                                })
+                            && match filter {
+                                ApprovedFilter::CurrentWorld => row.current_world,
+                                ApprovedFilter::All => true,
+                                ApprovedFilter::Other => !row.current_world,
+                            }
                     })
                     .cloned()
                     .collect::<Vec<_>>()
@@ -791,6 +799,66 @@ mod tests {
             order,
             ["3:z-first.conf", "3:a-third.conf", "3:b-fourth.conf"]
         );
+    }
+
+    #[test]
+    fn approval_filter_updates_both_lists() {
+        let (send, _receive) = mpsc::channel();
+        let mut filter_handle = None;
+        let mut ui = Ui::new(|| {
+            let approved = [
+                (ApprovalSource::User, true, "User current"),
+                (ApprovalSource::User, false, "User other"),
+                (ApprovalSource::Bundled, true, "Bundled current"),
+                (ApprovalSource::Bundled, false, "Bundled other"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (source, current_world, world))| ApprovedRow {
+                generation: 0,
+                source,
+                report: Report::parse(
+                    &format!("quad-{index}.conf"),
+                    &format!(
+                        "# Plane analysis report\n# Shape: Unity Quad\n# VS SHA-1: {}\n# PS SHA-1: {}\n\
+                         # Geometry SHA-1: {}\n# Planar triangles: 2 / 2\n# VRChat World Name: {world}\n",
+                        "a".repeat(40), "b".repeat(40), "c".repeat(40),
+                    ),
+                ).unwrap(),
+                current_world,
+                can_hide: false,
+                hidden: false,
+            })
+            .collect();
+            let snapshot = signal(Snapshot {
+                approved,
+                ..Snapshot::default()
+            });
+            let filter = signal(ApprovedFilter::CurrentWorld);
+            filter_handle = Some(filter);
+            approved_section(snapshot, filter, send)
+        });
+        let filter = filter_handle.unwrap();
+        for (mode, current, other) in [
+            (ApprovedFilter::CurrentWorld, true, false),
+            (ApprovedFilter::All, true, true),
+            (ApprovedFilter::Other, false, true),
+        ] {
+            filter.set(mode);
+            ui.update();
+            with_doc(|doc| {
+                for (label, visible) in [
+                    ("User current", current),
+                    ("Bundled current", current),
+                    ("User other", other),
+                    ("Bundled other", other),
+                ] {
+                    assert_eq!(doc.nodes.iter().any(
+                        |(_, node)| matches!(&node.kind, NodeKind::Text(text) if text.text == label)
+                    ), visible, "{label}");
+                }
+            });
+        }
     }
 
     #[test]
