@@ -22,7 +22,7 @@ pub enum Command {
     HideApproved(u64, ApprovalSource, String),
     ReturnToSuggestions(u64, String),
     Approve(String),
-    SaveSizes(String, String, String),
+    SaveWorldSize(String, String),
     Stop,
 }
 
@@ -247,9 +247,9 @@ pub fn panel() -> (Div, Sender<Command>) {
                             });
                         }
                     }
-                    Ok(Command::SaveSizes(name, world_size, split_size)) => {
+                    Ok(Command::SaveWorldSize(name, world_size)) => {
                         status = Some(
-                            match targets.update_user_sizes(&name, &world_size, &split_size) {
+                            match targets.update_user_world_size(&name, &world_size) {
                                 Ok(()) => "手動サイズを保存しました".into(),
                                 Err(error) => format!("手動サイズを保存できませんでした ({error})"),
                             },
@@ -373,7 +373,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                 .items_center()
                 .gap(12.0_f32)
                 .child(checkbox(enabled, "Quad subdivision を有効にする"))
-                .child(checkbox(distance, "距離に応じて再分割する"))
+                .child(checkbox(distance, "原点からの距離に応じて再分割する"))
                 .child(text(move || {
                     snapshot.with(|s| match s.analysis_status {
                         AnalysisStatus::Waiting => "解析状態を待機中",
@@ -971,7 +971,7 @@ fn approved_list(
             let hide_name = row.report.name.clone();
             let save_name = row.report.name.clone();
             let is_user = row.source == ApprovalSource::User;
-            let (world_size, split_size) = row.report.manual_sizes();
+            let world_size = row.report.manual_world_size().unwrap_or_default();
             let size_label = row
                 .report
                 .measured_size()
@@ -979,7 +979,6 @@ fn approved_list(
                 .or_else(|| (!world_size.is_empty()).then(|| format!("{world_size} m (手動)")))
                 .unwrap_or_else(|| "サイズ不明".into());
             let size = signal(world_size.to_owned());
-            let split = signal(split_size.to_owned());
             let needs_size = is_user && row.report.measured_size().is_none();
             div()
                 .flex()
@@ -1037,14 +1036,8 @@ fn approved_list(
                             .gap(8.0_f32)
                             .child(label("ワールドサイズ (m)"))
                             .child(text_field(size).w(100.0))
-                            .child(label("分割幅 (m、任意)"))
-                            .child(text_field(split).w(100.0))
                             .child(button("サイズを保存").on_click(move |_| {
-                                let _ = save.send(Command::SaveSizes(
-                                    name.clone(),
-                                    size.get(),
-                                    split.get(),
-                                ));
+                                let _ = save.send(Command::SaveWorldSize(name.clone(), size.get()));
                             }))
                     },
                 ))

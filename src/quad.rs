@@ -79,6 +79,14 @@ fn field<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
+fn positive_size<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    field(text, label).filter(|value| {
+        value
+            .parse::<f64>()
+            .is_ok_and(|size| size.is_finite() && size > 0.0)
+    })
+}
+
 impl Report {
     pub fn parse(name: &str, text: &str) -> io::Result<Self> {
         let invalid = || {
@@ -136,13 +144,7 @@ impl Report {
                 .next()?;
             valid_world(id).then(|| id.to_owned())
         });
-        let has_manual_size = ["# Manual world size (m):", "# Manual split size (m):"]
-            .iter()
-            .any(|label| {
-                field(text, label)
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .is_some_and(|value| value.is_finite() && value > 0.0)
-            });
+        let has_manual_size = positive_size(text, "# Manual world size (m):").is_some();
         Ok(Self {
             name: name.to_owned(),
             text: text.to_owned(),
@@ -153,36 +155,32 @@ impl Report {
         })
     }
 
-    pub fn with_manual_sizes(&self, world_size: &str, split_size: &str) -> io::Result<Self> {
-        if world_size.trim().is_empty() && split_size.trim().is_empty() {
+    pub fn with_manual_world_size(&self, world_size: &str) -> io::Result<Self> {
+        let world_size = world_size.trim();
+        if world_size.is_empty() {
             return Ok(self.clone());
         }
-        let mut text = self.text.clone();
-        for (label, input) in [
-            ("# Manual world size (m):", world_size),
-            ("# Manual split size (m):", split_size),
-        ] {
-            if input.trim().is_empty() {
-                continue;
-            }
-            let size = input
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "手動サイズには正の数を指定してください",
-                    )
-                })?;
-            text = text
-                .lines()
-                .filter(|line| !line.trim_start().starts_with(label))
-                .map(|line| format!("{line}\n"))
-                .collect();
-            text.push_str(&format!("{label} {size}\n"));
-        }
+
+        let size = world_size
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "手動ワールドサイズには正の数を指定してください",
+                )
+            })?;
+        let mut text: String = self
+            .text
+            .lines()
+            .filter(|line| {
+                !line.trim_start().starts_with("# Manual world size (m):")
+                    && !line.trim_start().starts_with("# Manual split size (m):")
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        text.push_str(&format!("# Manual world size (m): {size}\n"));
         Self::parse(&self.name, &text)
     }
 
@@ -208,26 +206,13 @@ impl Report {
     }
 
     pub fn measured_size(&self) -> Option<&str> {
-        self.size_field("# Measured span (m):")
-            .or_else(|| self.size_field("# Longest primitive side (m):"))
-            .or_else(|| self.size_field("# Longest source edge (m):"))
+        positive_size(&self.text, "# Measured span (m):")
+            .or_else(|| positive_size(&self.text, "# Longest primitive side (m):"))
+            .or_else(|| positive_size(&self.text, "# Longest source edge (m):"))
     }
 
-    pub fn manual_sizes(&self) -> (&str, &str) {
-        (
-            self.size_field("# Manual world size (m):")
-                .unwrap_or_default(),
-            self.size_field("# Manual split size (m):")
-                .unwrap_or_default(),
-        )
-    }
-
-    fn size_field(&self, label: &str) -> Option<&str> {
-        field(&self.text, label).filter(|value| {
-            value
-                .parse::<f64>()
-                .is_ok_and(|value| value.is_finite() && value > 0.0)
-        })
+    pub fn manual_world_size(&self) -> Option<&str> {
+        positive_size(&self.text, "# Manual world size (m):")
     }
 
     pub fn world_id(&self) -> Option<&str> {
@@ -420,12 +405,7 @@ impl Targets {
             .any(|approved| approved.for_world(world) && approved.draw_key() == report.draw_key())
     }
 
-    pub fn update_user_sizes(
-        &mut self,
-        name: &str,
-        world_size: &str,
-        split_size: &str,
-    ) -> io::Result<()> {
+    pub fn update_user_world_size(&mut self, name: &str, world_size: &str) -> io::Result<()> {
         let report = self
             .user
             .iter_mut()
@@ -433,7 +413,7 @@ impl Targets {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "承認済み対象が見つかりません")
             })?;
-        let next = report.with_manual_sizes(world_size, split_size)?;
+        let next = report.with_manual_world_size(world_size)?;
         atomic_file(&self.directory.join(&next.name), next.text.as_bytes())?;
         *report = next;
         Ok(())
@@ -644,6 +624,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ignores_legacy_split_sizes_and_removes_them_when_editing() -> io::Result<()> {
+        let text = format!("{}\n# Manual split size (m): 25\n", BUNDLED_TARGETS[0].1);
+        let report = Report::parse("legacy-split.conf", &text)?;
+        assert!(!report.has_manual_size);
+        let edited = report.with_manual_world_size("1500")?;
+        assert_eq!(edited.manual_world_size(), Some("1500"));
+        assert!(!edited.text.contains("Manual split size"));
+        Ok(())
+    }
+
+    #[test]
     fn loads_existing_reports_and_prefers_manually_edited_user_targets() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let config = tmp.path().join("config.json");
@@ -655,8 +646,8 @@ mod tests {
             id: original.world_id.clone().unwrap(),
             name: Some("テストワールド".into()),
         };
-        let edited = original.with_manual_sizes("10000", "25")?;
-        assert!(original.with_manual_sizes("NaN", "10").is_err());
+        let edited = original.with_manual_world_size("10000")?;
+        assert!(original.with_manual_world_size("NaN").is_err());
         targets.approve(&edited, Some(&world))?;
 
         let targets = Targets::load(&config)?;
@@ -666,10 +657,7 @@ mod tests {
             .filter(|report| report.key == original.key)
             .collect();
         assert_eq!(matches.len(), 1);
-        assert_eq!(
-            field(&matches[0].text, "# Manual split size (m):"),
-            Some("25")
-        );
+        assert_eq!(matches[0].manual_world_size(), Some("10000"));
         assert_eq!(
             field(&matches[0].text, "# VRChat World Name:"),
             Some("テストワールド")
@@ -755,15 +743,18 @@ mod tests {
         targets.approve(&report, Some(&world))?;
 
         let name = targets.user[0].name.clone();
-        assert!(targets.update_user_sizes(&name, "-10", "7.5").is_err());
-        assert_eq!(targets.user[0].manual_sizes(), report.manual_sizes());
-        targets.update_user_sizes(&name, "1200", "7.5")?;
+        assert!(targets.update_user_world_size(&name, "-10").is_err());
+        assert_eq!(
+            targets.user[0].manual_world_size(),
+            report.manual_world_size()
+        );
+        targets.update_user_world_size(&name, "1200")?;
 
         let reloaded = Targets::load(&config)?;
         assert_eq!(reloaded.user.len(), 1);
         assert_eq!(reloaded.user[0].name, name);
         assert_eq!(reloaded.user[0].world_name(), world.name.as_deref());
-        assert_eq!(reloaded.user[0].manual_sizes(), ("1200", "7.5"));
+        assert_eq!(reloaded.user[0].manual_world_size(), Some("1200"));
         assert_eq!(reloaded.user[0].measured_size(), None);
         Ok(())
     }
@@ -778,7 +769,7 @@ mod tests {
             "returned-quad.conf",
             &template.replace(field(template, "# VS SHA-1:").unwrap(), &"e".repeat(40)),
         )?
-        .with_manual_sizes("1200", "15")?;
+        .with_manual_world_size("1200")?;
         let world = World {
             id: "wrld_11111111-1111-1111-1111-111111111111".into(),
             name: Some("Test world".into()),
@@ -810,7 +801,7 @@ mod tests {
         assert!(targets.user.is_empty());
         assert!(!saved_path.exists());
         assert_eq!(restored.name, report.name);
-        assert_eq!(restored.manual_sizes(), ("1200", "15"));
+        assert_eq!(restored.manual_world_size(), Some("1200"));
         assert_eq!(
             ipc.suggestions(|candidate| !targets.has_approval(candidate, Some(&world)))?,
             [restored.clone()]
@@ -818,7 +809,7 @@ mod tests {
 
         targets.approve(&restored, Some(&world))?;
         assert_eq!(targets.user[0].name, saved_name);
-        assert_eq!(targets.user[0].manual_sizes(), ("1200", "15"));
+        assert_eq!(targets.user[0].manual_world_size(), Some("1200"));
         Ok(())
     }
 
@@ -918,7 +909,7 @@ mod tests {
         };
         let bundled = targets.active(Some(&world))[0].clone();
         let approved_before = targets.approved().count();
-        targets.approve(&bundled.with_manual_sizes("3000", "20")?, Some(&world))?;
+        targets.approve(&bundled.with_manual_world_size("3000")?, Some(&world))?;
         assert_eq!(targets.approved().count(), approved_before + 1);
         let active = targets.active(Some(&world));
         assert_eq!(active.len(), 2);
