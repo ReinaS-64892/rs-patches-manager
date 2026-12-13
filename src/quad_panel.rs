@@ -22,7 +22,7 @@ pub enum Command {
     HideApproved(u64, ApprovalSource, String),
     ReturnToSuggestions(u64, String),
     Approve(String),
-    SaveWorldSize(String, String),
+    SaveSubdivision(String, String, bool),
     Stop,
 }
 
@@ -247,11 +247,11 @@ pub fn panel() -> (Div, Sender<Command>) {
                             });
                         }
                     }
-                    Ok(Command::SaveWorldSize(name, world_size)) => {
+                    Ok(Command::SaveSubdivision(name, world_size, force_model_origin)) => {
                         status = Some(
-                            match targets.update_user_world_size(&name, &world_size) {
-                                Ok(()) => "手動サイズを保存しました".into(),
-                                Err(error) => format!("手動サイズを保存できませんでした ({error})"),
+                            match targets.update_user_subdivision(&name, &world_size, force_model_origin) {
+                                Ok(()) => "分割設定を保存しました".into(),
+                                Err(error) => format!("分割設定を保存できませんでした ({error})"),
                             },
                         );
                     }
@@ -979,7 +979,8 @@ fn approved_list(
                 .or_else(|| (!world_size.is_empty()).then(|| format!("{world_size} m (手動)")))
                 .unwrap_or_else(|| "サイズ不明".into());
             let size = signal(world_size.to_owned());
-            let needs_size = is_user && row.report.measured_size().is_none();
+            let force_model_origin = signal(row.report.force_model_origin());
+            let size_unknown = row.report.measured_size().is_none();
             div()
                 .flex()
                 .flex_col()
@@ -1024,23 +1025,32 @@ fn approved_list(
                                 })
                         })),
                 )
-                .child(show(
-                    move || needs_size,
-                    move || {
-                        let save = save.clone();
-                        let name = save_name.clone();
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(8.0_f32)
-                            .child(label("ワールドサイズ (m)"))
-                            .child(text_field(size).w(100.0))
-                            .child(button("サイズを保存").on_click(move |_| {
-                                let _ = save.send(Command::SaveWorldSize(name.clone(), size.get()));
-                            }))
-                    },
-                ))
+                .children(is_user.then(|| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(8.0_f32)
+                        .child(checkbox(force_model_origin, "モデル原点を使う"))
+                        .child(show(
+                            move || size_unknown || force_model_origin.get(),
+                            move || {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(8.0_f32)
+                                    .child(label("ワールドサイズ (m、任意)"))
+                                    .child(text_field(size).w(100.0))
+                            },
+                        ))
+                        .child(button("設定を保存").on_click(move |_| {
+                            let _ = save.send(Command::SaveSubdivision(
+                                save_name.clone(),
+                                size.get(),
+                                force_model_origin.get(),
+                            ));
+                        }))
+                }))
         },
     )
 }

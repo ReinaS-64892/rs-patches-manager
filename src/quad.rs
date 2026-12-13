@@ -184,6 +184,37 @@ impl Report {
         Self::parse(&self.name, &text)
     }
 
+    fn with_subdivision_settings(
+        &self,
+        world_size: &str,
+        force_model_origin: bool,
+    ) -> io::Result<Self> {
+        let mut text: String = self
+            .text
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start();
+                !line.starts_with("# Use model origin:")
+                    && !line.starts_with("# Manual world size (m):")
+                    && !line.starts_with("# Manual split size (m):")
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        if force_model_origin {
+            text.push_str("# Use model origin: true\n");
+        }
+        let base = Self::parse(&self.name, &text)?;
+        base.with_manual_world_size(world_size)
+    }
+
+    pub fn force_model_origin(&self) -> bool {
+        field(&self.text, "# Use model origin:") == Some("true")
+    }
+
+    fn overrides_subdivision(&self) -> bool {
+        self.has_manual_size || self.force_model_origin()
+    }
+
     pub fn draw_key(&self) -> &str {
         &self.draw_key
     }
@@ -405,7 +436,12 @@ impl Targets {
             .any(|approved| approved.for_world(world) && approved.draw_key() == report.draw_key())
     }
 
-    pub fn update_user_world_size(&mut self, name: &str, world_size: &str) -> io::Result<()> {
+    pub fn update_user_subdivision(
+        &mut self,
+        name: &str,
+        world_size: &str,
+        force_model_origin: bool,
+    ) -> io::Result<()> {
         let report = self
             .user
             .iter_mut()
@@ -413,7 +449,7 @@ impl Targets {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "承認済み対象が見つかりません")
             })?;
-        let next = report.with_manual_world_size(world_size)?;
+        let next = report.with_subdivision_settings(world_size, force_model_origin)?;
         atomic_file(&self.directory.join(&next.name), next.text.as_bytes())?;
         *report = next;
         Ok(())
@@ -424,13 +460,14 @@ impl Targets {
         let user: Vec<_> = self.user.iter().filter(|r| r.for_world(world)).collect();
         let mut active: Vec<_> = bundled
             .filter(|report| {
-                !user
-                    .iter()
-                    .any(|candidate| candidate.key == report.key && candidate.has_manual_size)
+                !user.iter().any(|candidate| {
+                    candidate.key == report.key && candidate.overrides_subdivision()
+                })
             })
             .collect();
         for report in user {
-            if report.has_manual_size || !active.iter().any(|candidate| candidate.key == report.key)
+            if report.overrides_subdivision()
+                || !active.iter().any(|candidate| candidate.key == report.key)
             {
                 active.push(report);
             }
@@ -624,6 +661,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn persists_the_model_origin_override_and_prefers_it_to_a_bundled_report() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("config.json");
+        let mut targets = Targets::load(&config)?;
+        let bundled = targets
+            .bundled
+            .iter()
+            .find(|report| report.world_id().is_some() && report.measured_size().is_some())
+            .unwrap()
+            .clone();
+        let world = World {
+            id: bundled.world_id().unwrap().into(),
+            name: None,
+        };
+        targets.approve(&bundled, Some(&world))?;
+
+        let user_name = targets.user[0].name.clone();
+        targets.update_user_subdivision(&user_name, "", true)?;
+        let mut targets = Targets::load(&config)?;
+        let active = targets.active(Some(&world));
+        let active = active
+            .iter()
+            .find(|report| report.key == bundled.key)
+            .unwrap();
+        assert_eq!(active.name, user_name);
+        assert!(active.force_model_origin());
+        assert_eq!(active.manual_world_size(), None);
+
+        targets.update_user_subdivision(&user_name, "1100", true)?;
+        assert_eq!(targets.user[0].manual_world_size(), Some("1100"));
+        targets.update_user_subdivision(&user_name, "", false)?;
+        assert!(!targets.user[0].force_model_origin());
+        assert_eq!(targets.user[0].manual_world_size(), None);
+        Ok(())
+    }
+
+    #[test]
     fn ignores_legacy_split_sizes_and_removes_them_when_editing() -> io::Result<()> {
         let text = format!("{}\n# Manual split size (m): 25\n", BUNDLED_TARGETS[0].1);
         let report = Report::parse("legacy-split.conf", &text)?;
@@ -743,12 +817,16 @@ mod tests {
         targets.approve(&report, Some(&world))?;
 
         let name = targets.user[0].name.clone();
-        assert!(targets.update_user_world_size(&name, "-10").is_err());
+        assert!(
+            targets
+                .update_user_subdivision(&name, "-10", false)
+                .is_err()
+        );
         assert_eq!(
             targets.user[0].manual_world_size(),
             report.manual_world_size()
         );
-        targets.update_user_world_size(&name, "1200")?;
+        targets.update_user_subdivision(&name, "1200", false)?;
 
         let reloaded = Targets::load(&config)?;
         assert_eq!(reloaded.user.len(), 1);
