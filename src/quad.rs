@@ -45,11 +45,12 @@ impl AnalysisStatus {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct Settings {
     pub enabled: bool,
     pub analysis: Analysis,
     pub distance: bool,
+    pub detail_multiplier: f64,
 }
 
 impl Default for Settings {
@@ -58,6 +59,7 @@ impl Default for Settings {
             enabled: true,
             analysis: Analysis::Primitive,
             distance: true,
+            detail_multiplier: 1.0,
         }
     }
 }
@@ -569,6 +571,9 @@ impl Ipc {
                 .any(|entry| entry.draw_key() == target.draw_key())
         });
         let mut profiles = Vec::new();
+        if settings.detail_multiplier != 1.0 {
+            profiles.extend_from_slice(format!("D{}\x1e", settings.detail_multiplier).as_bytes());
+        }
         let mut has_targets = false;
         for (role, report) in targets
             .map(|r| (b'V', r))
@@ -768,9 +773,8 @@ mod tests {
         assert!(!targets.directory.exists());
 
         let settings = Settings {
-            analysis: Analysis::Primitive,
             distance: false,
-            enabled: true,
+            ..Settings::default()
         };
         ipc.publish(
             settings,
@@ -1016,6 +1020,18 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(roles(&fs::read(&path)?), [b'V', b'H']);
+        ipc.publish(
+            Settings {
+                detail_multiplier: 5.0,
+                ..settings
+            },
+            &active,
+            &[],
+            AnalysisStatus::Active(Analysis::Full),
+        )?;
+        let packet = fs::read(&path)?;
+        assert!(packet.starts_with(b"D5\x1e"));
+        assert_eq!(roles(&packet), [b'D', b'V', b'V']);
         ipc.publish(
             settings,
             &active,

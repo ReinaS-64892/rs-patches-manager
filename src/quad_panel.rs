@@ -141,6 +141,12 @@ pub fn panel() -> (Div, Sender<Command>) {
     let enabled = signal(defaults.enabled);
     let analysis = signal(defaults.analysis);
     let distance = signal(defaults.distance);
+    let detail_multiplier = signal(defaults.detail_multiplier);
+    let detail_entry = signal(defaults.detail_multiplier.to_string());
+    let entered_detail = move || {
+        let value = detail_entry.with(|input| input.trim().parse::<f64>().ok())?;
+        (0.01..=100.0).contains(&value).then_some(value)
+    };
     let approved_filter = signal(ApprovedFilter::CurrentWorld);
     let world_selection = signal(None);
     let snapshot = signal(Snapshot::default());
@@ -361,6 +367,7 @@ pub fn panel() -> (Div, Sender<Command>) {
             enabled: enabled.get(),
             analysis: analysis.get(),
             distance: distance.get(),
+            detail_multiplier: detail_multiplier.get(),
         }));
     });
 
@@ -374,6 +381,31 @@ pub fn panel() -> (Div, Sender<Command>) {
                 .gap(12.0_f32)
                 .child(checkbox(enabled, "Quad subdivision を有効にする"))
                 .child(checkbox(distance, "原点からの距離に応じて再分割する"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(6.0_f32)
+                        .child(text("再分割倍率"))
+                        .child(text_field(detail_entry).w(72.0))
+                        .child(text("倍"))
+                        .child(
+                            button("適用")
+                                .disabled(move || {
+                                    entered_detail()
+                                        .is_none_or(|value| value == detail_multiplier.get())
+                                })
+                                .on_click(move |_| {
+                                    if let Some(value) = entered_detail() {
+                                        detail_multiplier.set(value);
+                                    }
+                                }),
+                        )
+                        .child(show(
+                            move || entered_detail().is_none(),
+                            move || text("0.01〜100 を入力"),
+                        )),
+                )
                 .child(text(move || {
                     snapshot.with(|s| match s.analysis_status {
                         AnalysisStatus::Waiting => "解析状態を待機中",
