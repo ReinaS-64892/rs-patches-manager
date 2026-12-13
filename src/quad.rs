@@ -45,12 +45,11 @@ impl AnalysisStatus {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub enabled: bool,
     pub analysis: Analysis,
     pub distance: bool,
-    pub detail_multiplier: f64,
 }
 
 impl Default for Settings {
@@ -59,7 +58,6 @@ impl Default for Settings {
             enabled: true,
             analysis: Analysis::Primitive,
             distance: true,
-            detail_multiplier: 1.0,
         }
     }
 }
@@ -87,6 +85,13 @@ fn positive_size<'a>(text: &'a str, label: &str) -> Option<&'a str> {
             .parse::<f64>()
             .is_ok_and(|size| size.is_finite() && size > 0.0)
     })
+}
+
+const DETAIL_LABEL: &str = "# Subdivision detail multiplier:";
+
+fn parse_detail_multiplier(input: &str) -> Option<f64> {
+    let value = input.trim().parse::<f64>().ok()?;
+    (0.01..=100.0).contains(&value).then_some(value)
 }
 
 impl Report {
@@ -190,7 +195,14 @@ impl Report {
         &self,
         world_size: &str,
         force_model_origin: bool,
+        detail_multiplier: &str,
     ) -> io::Result<Self> {
+        let detail = parse_detail_multiplier(detail_multiplier).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "再分割倍率には 0.01〜100 を指定してください",
+            )
+        })?;
         let mut text: String = self
             .text
             .lines()
@@ -199,11 +211,15 @@ impl Report {
                 !line.starts_with("# Use model origin:")
                     && !line.starts_with("# Manual world size (m):")
                     && !line.starts_with("# Manual split size (m):")
+                    && !line.starts_with(DETAIL_LABEL)
             })
             .map(|line| format!("{line}\n"))
             .collect();
         if force_model_origin {
             text.push_str("# Use model origin: true\n");
+        }
+        if detail != 1.0 {
+            text.push_str(&format!("{DETAIL_LABEL} {detail}\n"));
         }
         let base = Self::parse(&self.name, &text)?;
         base.with_manual_world_size(world_size)
@@ -213,8 +229,14 @@ impl Report {
         field(&self.text, "# Use model origin:") == Some("true")
     }
 
+    pub fn detail_multiplier(&self) -> f64 {
+        field(&self.text, DETAIL_LABEL)
+            .and_then(parse_detail_multiplier)
+            .unwrap_or(1.0)
+    }
+
     fn overrides_subdivision(&self) -> bool {
-        self.has_manual_size || self.force_model_origin()
+        self.has_manual_size || self.force_model_origin() || self.detail_multiplier() != 1.0
     }
 
     pub fn draw_key(&self) -> &str {
@@ -443,6 +465,7 @@ impl Targets {
         name: &str,
         world_size: &str,
         force_model_origin: bool,
+        detail_multiplier: &str,
     ) -> io::Result<()> {
         let report = self
             .user
@@ -451,7 +474,8 @@ impl Targets {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "承認済み対象が見つかりません")
             })?;
-        let next = report.with_subdivision_settings(world_size, force_model_origin)?;
+        let next =
+            report.with_subdivision_settings(world_size, force_model_origin, detail_multiplier)?;
         atomic_file(&self.directory.join(&next.name), next.text.as_bytes())?;
         *report = next;
         Ok(())
@@ -571,9 +595,6 @@ impl Ipc {
                 .any(|entry| entry.draw_key() == target.draw_key())
         });
         let mut profiles = Vec::new();
-        if settings.detail_multiplier != 1.0 {
-            profiles.extend_from_slice(format!("D{}\x1e", settings.detail_multiplier).as_bytes());
-        }
         let mut has_targets = false;
         for (role, report) in targets
             .map(|r| (b'V', r))
@@ -683,7 +704,7 @@ mod tests {
         targets.approve(&bundled, Some(&world))?;
 
         let user_name = targets.user[0].name.clone();
-        targets.update_user_subdivision(&user_name, "", true)?;
+        targets.update_user_subdivision(&user_name, "", true, "1")?;
         let mut targets = Targets::load(&config)?;
         let active = targets.active(Some(&world));
         let active = active
@@ -694,9 +715,9 @@ mod tests {
         assert!(active.force_model_origin());
         assert_eq!(active.manual_world_size(), None);
 
-        targets.update_user_subdivision(&user_name, "1100", true)?;
+        targets.update_user_subdivision(&user_name, "1100", true, "1")?;
         assert_eq!(targets.user[0].manual_world_size(), Some("1100"));
-        targets.update_user_subdivision(&user_name, "", false)?;
+        targets.update_user_subdivision(&user_name, "", false, "1")?;
         assert!(!targets.user[0].force_model_origin());
         assert_eq!(targets.user[0].manual_world_size(), None);
         Ok(())
@@ -823,20 +844,26 @@ mod tests {
         let name = targets.user[0].name.clone();
         assert!(
             targets
-                .update_user_subdivision(&name, "-10", false)
+                .update_user_subdivision(&name, "-10", false, "1")
                 .is_err()
         );
         assert_eq!(
             targets.user[0].manual_world_size(),
             report.manual_world_size()
         );
-        targets.update_user_subdivision(&name, "1200", false)?;
+        targets.update_user_subdivision(&name, "1200", false, "5")?;
+        assert!(
+            targets
+                .update_user_subdivision(&name, "", true, "0")
+                .is_err()
+        );
 
         let reloaded = Targets::load(&config)?;
         assert_eq!(reloaded.user.len(), 1);
         assert_eq!(reloaded.user[0].name, name);
         assert_eq!(reloaded.user[0].world_name(), world.name.as_deref());
         assert_eq!(reloaded.user[0].manual_world_size(), Some("1200"));
+        assert_eq!(reloaded.user[0].detail_multiplier(), 5.0);
         assert_eq!(reloaded.user[0].measured_size(), None);
         Ok(())
     }
@@ -991,7 +1018,9 @@ mod tests {
         };
         let bundled = targets.active(Some(&world))[0].clone();
         let approved_before = targets.approved().count();
-        targets.approve(&bundled.with_manual_world_size("3000")?, Some(&world))?;
+        targets.approve(&bundled, Some(&world))?;
+        let name = targets.user[0].name.clone();
+        targets.update_user_subdivision(&name, "", false, "5")?;
         assert_eq!(targets.approved().count(), approved_before + 1);
         let active = targets.active(Some(&world));
         assert_eq!(active.len(), 2);
@@ -1021,24 +1050,25 @@ mod tests {
         };
         assert_eq!(roles(&fs::read(&path)?), [b'V', b'H']);
         ipc.publish(
-            Settings {
-                detail_multiplier: 5.0,
-                ..settings
-            },
-            &active,
-            &[],
-            AnalysisStatus::Active(Analysis::Full),
-        )?;
-        let packet = fs::read(&path)?;
-        assert!(packet.starts_with(b"D5\x1e"));
-        assert_eq!(roles(&packet), [b'D', b'V', b'V']);
-        ipc.publish(
             settings,
             &active,
             &[],
             AnalysisStatus::Active(Analysis::Full),
         )?;
-        assert_eq!(roles(&fs::read(&path)?), [b'V', b'V']);
+        let packet = fs::read_to_string(&path)?;
+        assert_eq!(roles(packet.as_bytes()), [b'V', b'V']);
+        assert_eq!(
+            packet.matches("# Subdivision detail multiplier: 5").count(),
+            1
+        );
+        assert!(
+            packet
+                .split('\x1e')
+                .any(|record| record.contains(&targets.user[0].text))
+        );
+        targets.update_user_subdivision(&name, "", false, "1")?;
+        assert_eq!(targets.user[0].detail_multiplier(), 1.0);
+        assert!(!targets.user[0].text.contains(DETAIL_LABEL));
         assert_eq!(Targets::load(&config)?.user.len(), 1);
         Ok(())
     }
