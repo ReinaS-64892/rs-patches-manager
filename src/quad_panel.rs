@@ -498,6 +498,8 @@ fn candidate_details(
 }
 
 const HIDE_WIDTH: f32 = 56.0;
+const CANDIDATE_ROW_HEIGHT: f32 = 40.0;
+const HIDE_RANGE_LABEL: &str = "先頭からまとめて Hide";
 const APPROVE_WIDTH: f32 = 110.0;
 const HASH_WIDTH: f32 = 176.0;
 const SIZE_WIDTH: f32 = 104.0;
@@ -515,12 +517,147 @@ fn grid_row() -> Div {
         .flex_none()
 }
 
+fn hide_prefix_slider(
+    snapshot: Signal<Snapshot>,
+    preview: Signal<Option<(usize, usize)>>,
+    viewport: NodeRef,
+    send: Sender<Command>,
+) -> Div {
+    let drag_keys = std::cell::RefCell::new(Vec::new());
+    let range = memo(move || {
+        preview.get().unwrap_or_else(|| {
+            snapshot.with(|state| {
+                (
+                    state
+                        .candidates
+                        .iter()
+                        .take_while(|(_, _, hidden)| *hidden)
+                        .count(),
+                    state.candidates.len(),
+                )
+            })
+        })
+    });
+    let fraction = move || {
+        let (count, total) = range.get();
+        count as f32 * 100.0 / total.max(1) as f32
+    };
+    let keyboard = send.clone();
+
+    div()
+        .absolute()
+        .top(0)
+        .bottom(0)
+        .left(6)
+        .w(16)
+        .focusable()
+        .select_none()
+        .cursor(CursorIcon::NsResize)
+        .hover(|s| s.bg(theme().hover))
+        .focused(|s| s.bg(theme().selected))
+        .disabled(move || {
+            snapshot.with(|s| !s.analysis_status.is_active() || s.candidates.is_empty())
+        })
+        .access(move |a| {
+            let (count, total) = range.get();
+            a.role(Role::Slider)
+                .label(HIDE_RANGE_LABEL)
+                .description("ドラッグして、先頭から指定件数を非表示にします。")
+                .value(count as f64, 0.0, total as f64)
+                .step(1.0)
+        })
+        .grab_threshold(1.0)
+        .on_grab(move |event| match event.phase {
+            GrabPhase::Start => {
+                *drag_keys.borrow_mut() = snapshot
+                    .with_untracked(|s| s.candidates.iter().map(|(id, _, _)| id.clone()).collect());
+            }
+            GrabPhase::Move | GrabPhase::End => {
+                let keys = drag_keys.borrow();
+                let fraction = (event.local.y / event.rect.height.max(1) as f32).clamp(0.0, 1.0);
+                let count = (fraction * keys.len() as f32).round() as usize;
+                if event.phase == GrabPhase::End {
+                    preview.set(None);
+                    if count > 0 {
+                        let _ =
+                            send.send(Command::Batch(BatchAction::HideAll, keys[..count].to_vec()));
+                    }
+                } else {
+                    preview.set(Some((count, keys.len())));
+                    if let Some(rect) = viewport.logical_rect() {
+                        let offset = viewport.scroll_offset().y;
+                        let end = count as f32 * CANDIDATE_ROW_HEIGHT;
+                        let start = (end - CANDIDATE_ROW_HEIGHT).max(0.0);
+                        if start < offset {
+                            viewport.scroll_to(0.0, start);
+                        } else if end > offset + rect.height {
+                            viewport.scroll_to(0.0, end - rect.height);
+                        }
+                    }
+                }
+            }
+            GrabPhase::Cancel => preview.set(None),
+        })
+        .on_key_down(move |event| {
+            let (count, total) = range.get();
+            let next = match event.key {
+                Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => (count + 1).min(total),
+                Key::Named(NamedKey::End) => total,
+                _ => return,
+            };
+            event.prevent_default();
+            if next > count {
+                let keys = snapshot.with_untracked(|state| {
+                    state
+                        .candidates
+                        .iter()
+                        .skip(count)
+                        .take(next - count)
+                        .map(|(id, _, _)| id.clone())
+                        .collect()
+                });
+                let _ = keyboard.send(Command::Batch(BatchAction::HideAll, keys));
+            }
+        })
+        .child(
+            div()
+                .absolute()
+                .top(6)
+                .bottom(6)
+                .left(6)
+                .w(4)
+                .rounded(2.0_f32)
+                .dyn_style(|s| s.bg(theme().border))
+                .child(
+                    div()
+                        .absolute()
+                        .top(0)
+                        .w(4)
+                        .rounded(2.0_f32)
+                        .dyn_style(move |s| s.h(pct(fraction())).bg(theme().accent)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(-3)
+                        .mt(-4.0_f32)
+                        .w(10)
+                        .h(8)
+                        .rounded(4.0_f32)
+                        .dyn_style(move |s| s.top(pct(fraction())).bg(theme().accent)),
+                ),
+        )
+}
+
 fn candidate_grid(
     snapshot: Signal<Snapshot>,
     selected: Signal<Option<String>>,
     send: Sender<Command>,
 ) -> Div {
     let height = signal(352.0_f32);
+    let hide_preview = signal(None);
+    let viewport = node_ref();
+    let hide_slider = hide_prefix_slider(snapshot, hide_preview, viewport, send.clone());
     let drag_start = std::cell::Cell::new(0.0);
     let clamp_height = |value: f32| value.clamp(140.0, 840.0);
     let rows = for_each(
@@ -548,6 +685,7 @@ fn candidate_grid(
                 },
             );
             grid_row()
+                .h(CANDIDATE_ROW_HEIGHT)
                 .py(4.0_f32)
                 .dyn_style(move |s| {
                     let t = theme();
@@ -559,7 +697,12 @@ fn candidate_grid(
                         },
                     )
                 })
-                .child(div().w(HIDE_WIDTH).child(checkbox(checked, "")))
+                .child(
+                    div()
+                        .w(HIDE_WIDTH)
+                        .pl(17.0_f32)
+                        .child(checkbox(checked, "")),
+                )
                 .child(button("承認に移動").w(APPROVE_WIDTH).on_click(move |_| {
                     let _ = approve.send(Command::Approve(approve_id.clone()));
                 }))
@@ -591,7 +734,11 @@ fn candidate_grid(
         .min_w(0.0)
         .gap(8.0_f32)
         .child(label(move || {
-            snapshot.with(|s| format!("解析候補 {} 件", s.candidates.len()))
+            let total = snapshot.with(|s| s.candidates.len());
+            match hide_preview.get() {
+                Some((count, _)) => format!("解析候補 {total} 件 / 先頭 {count} 件を Hide"),
+                None => format!("解析候補 {total} 件"),
+            }
         }))
         .child(
             div().min_w(0.0).overflow_x_scroll().child(
@@ -614,12 +761,18 @@ fn candidate_grid(
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
+                            .relative()
                             .flex_none()
-                            .overflow_y_scroll()
-                            .dyn_style(move |s| s.h(height.get()))
-                            .child(rows),
+                            .child(
+                                div()
+                                    .node_ref(viewport)
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_y_scroll()
+                                    .dyn_style(move |s| s.h(height.get()))
+                                    .child(rows),
+                            )
+                            .child(hide_slider),
                     ),
             ),
         )
@@ -1286,5 +1439,47 @@ mod tests {
         });
         ui.update();
         assert!(rect_below("候補外", header.y).x > right_column);
+
+        let slider = accessibility::snapshot()
+            .nodes
+            .into_iter()
+            .find(|node| node.label.as_deref() == Some(HIDE_RANGE_LABEL))
+            .unwrap()
+            .bounds;
+        let start = PointF::new(slider.x + slider.width / 2.0, slider.y + 2.0);
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: start,
+            modifiers: Modifiers::default(),
+        });
+        ui.handle_event(WindowEvent::PointerButton {
+            position: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        let quarter = PointF::new(start.x, slider.y + slider.height / 4.0);
+        ui.handle_event(WindowEvent::PointerMoved {
+            position: quarter,
+            modifiers: Modifiers::default(),
+        });
+        ui.update();
+        assert!(rect("解析候補 41 件 / 先頭 10 件を Hide").height > 0);
+        assert!(receive.try_recv().is_err());
+        ui.handle_event(WindowEvent::PointerButton {
+            position: quarter,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::default(),
+            time: 0,
+        });
+        ui.update();
+        let expected = std::iter::once("3:quad-local.conf".to_owned())
+            .chain((0..9).map(|index| format!("3:quad-{index}.conf")))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            receive.try_recv(),
+            Ok(Command::Batch(BatchAction::HideAll, keys)) if keys == expected
+        ));
     }
 }
