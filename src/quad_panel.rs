@@ -20,6 +20,7 @@ pub enum Command {
     RestoreExcluded(u64),
     Batch(BatchAction, Vec<String>),
     HideApproved(u64, ApprovalSource, String),
+    ReturnToSuggestions(u64, String),
     Approve(String),
     SaveSizes(String, String, String),
     Stop,
@@ -216,6 +217,21 @@ pub fn panel() -> (Div, Sender<Command>) {
                                 })
                         {
                             toggle_hide(&mut hidden, report);
+                        }
+                    }
+                    Ok(Command::ReturnToSuggestions(row_generation, name)) => {
+                        if row_generation == generation && analysis_status.is_active() {
+                            status = Some(match targets.return_to_suggestions(&name, world.as_ref(), &ipc) {
+                                Ok(report) if targets.has_approval(&report, world.as_ref()) => {
+                                    "ユーザー承認を解除しました。同じ描画に別の承認が残っています".into()
+                                }
+                                Ok(report) => {
+                                    excluded.remove(&report.name);
+                                    hidden.remove(report.draw_key());
+                                    "解析候補に戻しました".into()
+                                }
+                                Err(error) => format!("解析候補に戻せませんでした ({error})"),
+                            });
                         }
                     }
                     Ok(Command::Approve(key)) => {
@@ -796,6 +812,8 @@ fn approved_list(
         },
         move |row| {
             let hide = send.clone();
+            let return_to_suggestions = send.clone();
+            let return_name = row.report.name.clone();
             let save = send.clone();
             let hide_name = row.report.name.clone();
             let save_name = row.report.name.clone();
@@ -841,7 +859,18 @@ fn approved_list(
                                         hide_name.clone(),
                                     ));
                                 }),
-                        ),
+                        )
+                        .children(is_user.then(|| {
+                            button("候補に戻す")
+                                .disabled(move || !row.can_hide)
+                                .on_click(move |_| {
+                                    let _ =
+                                        return_to_suggestions.send(Command::ReturnToSuggestions(
+                                            row.generation,
+                                            return_name.clone(),
+                                        ));
+                                })
+                        })),
                 )
                 .child(show(
                     move || needs_size,
@@ -1043,6 +1072,17 @@ mod tests {
 
         ui.update();
         assert_eq!(count_selects(), 1);
+        assert!(find("候補に戻す").unwrap().x > find("Hide").unwrap().x);
+        assert_eq!(
+            with_doc(|doc| doc
+                .nodes
+                .iter()
+                .filter(|(_, node)| {
+                    matches!(&node.kind, NodeKind::Text(text) if text.text == "候補に戻す")
+                })
+                .count()),
+            1
+        );
         assert!(find("Zulu user").is_some() && find("Zulu bundled").is_some());
         assert!(find("Alpha user").is_none() && find("Alpha bundled").is_none());
 

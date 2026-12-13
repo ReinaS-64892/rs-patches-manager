@@ -382,6 +382,37 @@ impl Targets {
         Ok(())
     }
 
+    pub fn return_to_suggestions(
+        &mut self,
+        name: &str,
+        world: Option<&World>,
+        ipc: &Ipc,
+    ) -> io::Result<Report> {
+        let index = self
+            .user
+            .iter()
+            .position(|report| report.name == name && report.for_world(world))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "承認済み対象が見つかりません")
+            })?;
+        let approved = &self.user[index];
+        let name = approved
+            .world_id()
+            .and_then(|id| approved.name.strip_prefix(id))
+            .and_then(|rest| rest.strip_prefix('-'))
+            .unwrap_or(&approved.name);
+        let candidate = Report::parse(name, &approved.text)?;
+        ipc.write_suggestion(&candidate)?;
+        let path = self.directory.join(&approved.name);
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.user.remove(index);
+        Ok(candidate)
+    }
+
     pub fn has_approval(&self, report: &Report, world: Option<&World>) -> bool {
         self.bundled
             .iter()
@@ -581,6 +612,14 @@ impl Ipc {
         }
     }
 
+    fn write_suggestion(&self, report: &Report) -> io::Result<()> {
+        let session = self.session.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "解析セッションがありません")
+        })?;
+        let path = session.path().join("suggestion").join(&report.name);
+        atomic_file(&path, report.text.as_bytes())
+    }
+
     pub fn suggestions(&self, include: impl Fn(&Report) -> bool) -> io::Result<Vec<Report>> {
         self.session.as_ref().map_or(Ok(Vec::new()), |session| {
             read_reports(
@@ -726,6 +765,60 @@ mod tests {
         assert_eq!(reloaded.user[0].world_name(), world.name.as_deref());
         assert_eq!(reloaded.user[0].manual_sizes(), ("1200", "7.5"));
         assert_eq!(reloaded.user[0].measured_size(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn returns_a_saved_approval_to_candidates_without_losing_manual_sizes() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("config.json");
+        let mut targets = Targets::load(&config)?;
+        let template = &targets.bundled[0].text;
+        let report = Report::parse(
+            "returned-quad.conf",
+            &template.replace(field(template, "# VS SHA-1:").unwrap(), &"e".repeat(40)),
+        )?
+        .with_manual_sizes("1200", "15")?;
+        let world = World {
+            id: "wrld_11111111-1111-1111-1111-111111111111".into(),
+            name: Some("Test world".into()),
+        };
+
+        targets.approve(&report, Some(&world))?;
+        let saved_name = targets.user[0].name.clone();
+        let saved_path = targets.directory.join(&saved_name);
+        let mut ipc = Ipc::open(&tmp.path().join("ipc"))?;
+        assert!(
+            targets
+                .return_to_suggestions(&saved_name, Some(&world), &ipc)
+                .is_err()
+        );
+        assert!(saved_path.is_file());
+
+        ipc.publish(
+            Settings::default(),
+            &[],
+            &[],
+            AnalysisStatus::Active(Analysis::Full),
+        )?;
+        assert!(
+            targets
+                .return_to_suggestions(&saved_name, None, &ipc)
+                .is_err()
+        );
+        let restored = targets.return_to_suggestions(&saved_name, Some(&world), &ipc)?;
+        assert!(targets.user.is_empty());
+        assert!(!saved_path.exists());
+        assert_eq!(restored.name, report.name);
+        assert_eq!(restored.manual_sizes(), ("1200", "15"));
+        assert_eq!(
+            ipc.suggestions(|candidate| !targets.has_approval(candidate, Some(&world)))?,
+            [restored.clone()]
+        );
+
+        targets.approve(&restored, Some(&world))?;
+        assert_eq!(targets.user[0].name, saved_name);
+        assert_eq!(targets.user[0].manual_sizes(), ("1200", "15"));
         Ok(())
     }
 
