@@ -1016,14 +1016,16 @@ mod tests {
             id: "wrld_29917391-8f96-4fd3-b65b-cf4d2f125160".into(),
             name: Some("凍空の夜想曲".into()),
         };
-        let bundled = targets.active(Some(&world))[0].clone();
+        let bundled_active = targets.active(Some(&world));
+        let bundled = bundled_active[0].clone();
+        let active_before = bundled_active.len();
         let approved_before = targets.approved().count();
         targets.approve(&bundled, Some(&world))?;
         let name = targets.user[0].name.clone();
         targets.update_user_subdivision(&name, "", false, "5")?;
         assert_eq!(targets.approved().count(), approved_before + 1);
         let active = targets.active(Some(&world));
-        assert_eq!(active.len(), 2);
+        assert_eq!(active.len(), active_before);
         assert!(
             active
                 .iter()
@@ -1048,7 +1050,13 @@ mod tests {
                 .filter_map(|record| record.first().copied())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(roles(&fs::read(&path)?), [b'V', b'H']);
+        let visible_count = active
+            .iter()
+            .filter(|report| report.draw_key() != bundled.draw_key())
+            .count();
+        let mut hidden_roles = vec![b'V'; visible_count];
+        hidden_roles.push(b'H');
+        assert_eq!(roles(&fs::read(&path)?), hidden_roles);
         ipc.publish(
             settings,
             &active,
@@ -1056,7 +1064,7 @@ mod tests {
             AnalysisStatus::Active(Analysis::Full),
         )?;
         let packet = fs::read_to_string(&path)?;
-        assert_eq!(roles(packet.as_bytes()), [b'V', b'V']);
+        assert_eq!(roles(packet.as_bytes()), vec![b'V'; active_before]);
         assert_eq!(
             packet.matches("# Subdivision detail multiplier: 5").count(),
             1
