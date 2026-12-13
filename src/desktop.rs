@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anti_webui::core::channel::ui_channel;
 use anti_webui::prelude::*;
-use rs_patches_manager::world::{LogSource, WorldMonitor, WorldStatus};
+use rs_patches_manager::world::{ClientMode, LogSource, WorldMonitor, WorldStatus};
 
 use crate::{dfr_panel, gaze_debug, quad_panel};
 
@@ -45,10 +45,13 @@ fn world_view(source: LogSource, quad: mpsc::Sender<quad_panel::Command>) -> Div
             let mut monitor = WorldMonitor::new(source);
             let mut last = None;
             loop {
-                let snapshot = monitor.poll().map_err(|error| error.to_string());
+                let snapshot = monitor
+                    .poll()
+                    .map(|world| (world, monitor.client_mode()))
+                    .map_err(|error| error.to_string());
                 if last.as_ref() != Some(&snapshot) {
                     let world = match &snapshot {
-                        Ok(WorldStatus::InWorld(world)) => Some(world.clone()),
+                        Ok((WorldStatus::InWorld(world), _)) => Some(world.clone()),
                         _ => None,
                     };
                     let _ = quad.send(quad_panel::Command::World(world));
@@ -77,11 +80,13 @@ fn world_view(source: LogSource, quad: mpsc::Sender<quad_panel::Command>) -> Div
                 .child(
                     text(move || match status.get() {
                         None => "ログを確認中".into(),
-                        Some(Ok(WorldStatus::WaitingForLog)) => "ログの作成を待っています".into(),
-                        Some(Ok(WorldStatus::OutsideWorld)) => {
+                        Some(Ok((WorldStatus::WaitingForLog, _))) => {
+                            "ログの作成を待っています".into()
+                        }
+                        Some(Ok((WorldStatus::OutsideWorld, _))) => {
                             "参加中のワールドはありません".into()
                         }
-                        Some(Ok(WorldStatus::InWorld(world))) => world
+                        Some(Ok((WorldStatus::InWorld(world), _))) => world
                             .name
                             .unwrap_or_else(|| "ワールド名がログにありません".into()),
                         Some(Err(error)) => format!("ログを読み込めませんでした\n{error}"),
@@ -90,13 +95,29 @@ fn world_view(source: LogSource, quad: mpsc::Sender<quad_panel::Command>) -> Div
                     .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(show(
-                    move || matches!(status.get(), Some(Ok(WorldStatus::InWorld(_)))),
+                    move || matches!(status.get(), Some(Ok((WorldStatus::InWorld(_), _)))),
                     move || {
                         text(move || match status.get() {
-                            Some(Ok(WorldStatus::InWorld(world))) => world.id,
+                            Some(Ok((WorldStatus::InWorld(world), _))) => world.id,
                             _ => String::new(),
                         })
                         .dyn_style(|s| s.text_color(theme().text_muted))
+                    },
+                ))
+                .child(show(
+                    move || {
+                        matches!(
+                            status.get(),
+                            Some(Ok((WorldStatus::OutsideWorld | WorldStatus::InWorld(_), _)))
+                        )
+                    },
+                    move || {
+                        text(move || match status.get() {
+                            Some(Ok((_, ClientMode::Desktop))) => "デスクトップモード",
+                            Some(Ok((_, ClientMode::Vr))) => "VR モード",
+                            Some(Ok((_, ClientMode::VrInitializing))) => "VR 起動（初期化ログ）",
+                            _ => "起動モード不明",
+                        })
                     },
                 )),
         )

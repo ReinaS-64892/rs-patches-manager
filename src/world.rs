@@ -24,6 +24,15 @@ pub enum WorldStatus {
     InWorld(World),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClientMode {
+    #[default]
+    Unknown,
+    Desktop,
+    VrInitializing,
+    Vr,
+}
+
 pub enum LogSource {
     Auto,
     Directory(PathBuf),
@@ -86,6 +95,12 @@ impl WorldMonitor {
             Some(world) => WorldStatus::InWorld(world.clone()),
             None => WorldStatus::OutsideWorld,
         })
+    }
+
+    pub fn client_mode(&self) -> ClientMode {
+        self.active
+            .as_ref()
+            .map_or(ClientMode::Unknown, |tail| tail.state.client_mode)
     }
 }
 
@@ -221,6 +236,7 @@ impl LogTail {
 struct LogWorld {
     instance: InstanceState,
     world: Option<World>,
+    client_mode: ClientMode,
 }
 
 impl LogWorld {
@@ -228,14 +244,25 @@ impl LogWorld {
         let Some(event) = LogLine::parse(line).and_then(|line| recognize(&line)) else {
             return;
         };
-        if matches!(
-            event,
-            LogEvent::ApplicationQuit
-                | LogEvent::InstanceJoinFailed { .. }
-                | LogEvent::InstanceJoinBlocked
-        ) {
-            *self = Self::default();
-            return;
+        match event {
+            LogEvent::DesktopMode => self.client_mode = ClientMode::Desktop,
+            LogEvent::VrInitialized {
+                headset_model: Some(_),
+                ..
+            } => self.client_mode = ClientMode::Vr,
+            LogEvent::VrInitialized { .. } if self.client_mode != ClientMode::Vr => {
+                self.client_mode = ClientMode::VrInitializing;
+            }
+            LogEvent::ApplicationQuit => {
+                *self = Self::default();
+                return;
+            }
+            LogEvent::InstanceJoinFailed { .. } | LogEvent::InstanceJoinBlocked => {
+                self.instance = InstanceState::default();
+                self.world = None;
+                return;
+            }
+            _ => {}
         }
         match self.instance.observe(&event) {
             Some(InstanceTransition::Joined {
