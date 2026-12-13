@@ -8,12 +8,12 @@ use anti_webui::core::channel::ui_channel;
 use anti_webui::prelude::*;
 use rs_patches_manager::config;
 use rs_patches_manager::quad::{
-    Analysis, AnalysisStatus, ApprovalSource, IPC_ROOT, Ipc, Report, Settings, Targets,
+    Analysis, AnalysisStatus, ApprovalSource, DrawContext, IPC_ROOT, Ipc, Report, Settings, Targets,
 };
 use rs_patches_manager::world::World;
 
 pub enum Command {
-    World(Option<World>),
+    World(Option<World>, Option<DrawContext>),
     Settings(Settings),
     SetHidden(String, bool),
     Exclude(String),
@@ -72,6 +72,7 @@ struct ApprovedRow {
     report: Report,
     current_world: bool,
     can_hide: bool,
+    can_return: bool,
     hidden: bool,
 }
 
@@ -153,6 +154,7 @@ pub fn panel() -> (Div, Sender<Command>) {
             let mut targets = Targets::load(&config::path()?)?;
             let mut settings = Settings::default();
             let mut world: Option<World> = None;
+            let mut context = None;
             let mut hidden = BTreeMap::new();
             let mut excluded = BTreeSet::new();
             let mut suggestions: BTreeMap<String, Report> = BTreeMap::new();
@@ -166,9 +168,14 @@ pub fn panel() -> (Div, Sender<Command>) {
                 let mut reset = false;
                 match receive.recv_timeout(Duration::from_millis(200)) {
                     Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                    Ok(Command::World(next)) => {
-                        reset = world.as_ref().map(|w| &w.id) != next.as_ref().map(|w| &w.id);
+                    Ok(Command::World(next, next_context)) => {
+                        reset = world.as_ref().map(|w| &w.id) != next.as_ref().map(|w| &w.id)
+                            || (context.is_some() && context != next_context);
+                        if context != next_context {
+                            hidden.clear();
+                        }
                         world = next;
+                        context = next_context;
                     }
                     Ok(Command::Settings(next)) => {
                         settings = next;
@@ -213,7 +220,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                                 targets.approved().find(|(origin, report)| {
                                     *origin == source
                                         && report.name == name
-                                        && report.for_world(world.as_ref())
+                                        && report.applies_to(world.as_ref(), context)
                                 })
                         {
                             toggle_hide(&mut hidden, report);
@@ -221,8 +228,8 @@ pub fn panel() -> (Div, Sender<Command>) {
                     }
                     Ok(Command::ReturnToSuggestions(row_generation, name)) => {
                         if row_generation == generation && analysis_status.is_active() {
-                            status = Some(match targets.return_to_suggestions(&name, world.as_ref(), &ipc) {
-                                Ok(report) if targets.has_approval(&report, world.as_ref()) => {
+                            status = Some(match targets.return_to_suggestions(&name, world.as_ref(), context, &ipc) {
+                                Ok(report) if targets.has_approval(&report, world.as_ref(), context) => {
                                     "ユーザー承認を解除しました。同じ描画に別の承認が残っています".into()
                                 }
                                 Ok(report) => {
@@ -236,7 +243,7 @@ pub fn panel() -> (Div, Sender<Command>) {
                     }
                     Ok(Command::Approve(key)) => {
                         if let Some(report) = suggestions.get(&key) {
-                            status = Some(match targets.approve(report, world.as_ref()) {
+                            status = Some(match targets.approve(report, world.as_ref(), context) {
                                 Ok(()) => {
                                     hidden.remove(report.draw_key());
                                     "承認済み対象を保存しました".into()
@@ -271,13 +278,14 @@ pub fn panel() -> (Div, Sender<Command>) {
                     hidden.clear();
                     suggestions.clear();
                 }
-                let active = targets.active(world.as_ref());
+                let active = targets.active(world.as_ref(), context);
                 let debug_hide: Vec<_> = hidden.values().cloned().collect();
                 let result = ipc.publish(settings, &active, &debug_hide, analysis_status);
                 if result.is_ok() && analysis_status.is_active() {
                     let reports = ipc.suggestions(|report| {
                         !excluded.contains(&report.name)
-                            && !targets.has_approval(report, world.as_ref())
+                            && report.accepts_context(context)
+                            && !targets.has_approval(report, world.as_ref(), context)
                     })?;
                     refresh_suggestions(
                         &mut suggestions,
@@ -297,13 +305,16 @@ pub fn panel() -> (Div, Sender<Command>) {
                 let approved_rows: Vec<_> = targets
                     .approved()
                     .map(|(source, report)| {
-                        let applicable = report.for_world(world.as_ref());
+                        let applicable = report.applies_to(world.as_ref(), context);
                         ApprovedRow {
                             generation,
                             source,
                             report: report.clone(),
                             current_world: report.matches_world(world.as_ref()),
                             can_hide: applicable && analysis_status.is_active(),
+                            can_return: report.for_world(world.as_ref())
+                                && report.accepts_context(context)
+                                && analysis_status.is_active(),
                             hidden: applicable && hidden.contains_key(report.draw_key()),
                         }
                     })
@@ -960,6 +971,7 @@ fn approved_list(
                 row.report.name.clone(),
                 row.report.text.clone(),
                 row.can_hide,
+                row.can_return,
                 row.hidden,
             )
         },
@@ -1003,6 +1015,11 @@ fn approved_list(
                         .child(text(row.report.short_hashes()))
                         .child(text(row.report.shape()))
                         .child(text(size_label))
+                        .child(text(
+                            row.report
+                                .draw_context()
+                                .map_or("描画モード未指定", DrawContext::as_str),
+                        ))
                         .child(
                             button(if row.hidden { "Hide を解除" } else { "Hide" })
                                 .disabled(move || !row.can_hide)
@@ -1016,7 +1033,7 @@ fn approved_list(
                         )
                         .children(is_user.then(|| {
                             button("候補に戻す")
-                                .disabled(move || !row.can_hide)
+                                .disabled(move || !row.can_return)
                                 .on_click(move |_| {
                                     let _ =
                                         return_to_suggestions.send(Command::ReturnToSuggestions(
@@ -1192,6 +1209,7 @@ mod tests {
                     report: Report::parse(&format!("quad-{index}.conf"), &text).unwrap(),
                     current_world: world.is_some_and(|(id, _)| id == zulu),
                     can_hide: false,
+                    can_return: false,
                     hidden: false,
                 }
             })

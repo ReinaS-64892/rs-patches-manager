@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anti_webui::core::channel::ui_channel;
 use anti_webui::prelude::*;
+use rs_patches_manager::quad::DrawContext;
 use rs_patches_manager::world::{ClientMode, LogSource, WorldMonitor, WorldStatus};
 
 use crate::{dfr_panel, gaze_debug, quad_panel};
@@ -50,11 +51,17 @@ fn world_view(source: LogSource, quad: mpsc::Sender<quad_panel::Command>) -> Div
                     .map(|world| (world, monitor.client_mode()))
                     .map_err(|error| error.to_string());
                 if last.as_ref() != Some(&snapshot) {
-                    let world = match &snapshot {
-                        Ok((WorldStatus::InWorld(world), _)) => Some(world.clone()),
-                        _ => None,
+                    let (world, context) = match &snapshot {
+                        Ok((world, mode)) => {
+                            let world = match world {
+                                WorldStatus::InWorld(world) => Some(world.clone()),
+                                _ => None,
+                            };
+                            (world, DrawContext::from_client_mode(*mode))
+                        }
+                        Err(_) => (None, None),
                     };
-                    let _ = quad.send(quad_panel::Command::World(world));
+                    let _ = quad.send(quad_panel::Command::World(world, context));
                     update.send(snapshot.clone());
                     last = Some(snapshot);
                 }

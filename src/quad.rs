@@ -6,14 +6,45 @@ use std::time::Duration;
 
 use tempfile::{NamedTempFile, TempDir};
 
-use crate::world::World;
+use crate::world::{ClientMode, World};
 
 pub const IPC_ROOT: &str = "/dev/shm/vrchat_qs";
 const REPORT_LIMIT: usize = 16 * 1024;
 const IPC_LIMIT: usize = 1024 * 1024;
 pub const MAX_SUGGESTIONS: usize = 256;
+const DRAW_CONTEXT_LABEL: &str = "# Draw context:";
 
 include!(concat!(env!("OUT_DIR"), "/quad_targets.rs"));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawContext {
+    SingleCamera,
+    SinglePassStereo,
+}
+
+impl DrawContext {
+    pub fn from_client_mode(mode: ClientMode) -> Option<Self> {
+        match mode {
+            ClientMode::Desktop => Some(Self::SingleCamera),
+            ClientMode::Vr => Some(Self::SinglePassStereo),
+            ClientMode::Unknown | ClientMode::VrInitializing => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleCamera => "single-camera",
+            Self::SinglePassStereo => "single-pass-stereo",
+        }
+    }
+
+    fn filename_prefix(self) -> &'static str {
+        match self {
+            Self::SingleCamera => "ctx-sc-",
+            Self::SinglePassStereo => "ctx-sps-",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Analysis {
@@ -243,6 +274,39 @@ impl Report {
         &self.draw_key
     }
 
+    pub fn draw_context(&self) -> Option<DrawContext> {
+        match field(&self.text, DRAW_CONTEXT_LABEL)? {
+            "single-camera" => Some(DrawContext::SingleCamera),
+            "single-pass-stereo" => Some(DrawContext::SinglePassStereo),
+            _ => None,
+        }
+    }
+
+    pub fn accepts_context(&self, context: Option<DrawContext>) -> bool {
+        context.is_none()
+            || self
+                .draw_context()
+                .is_none_or(|saved| Some(saved) == context)
+    }
+
+    pub fn applies_to(&self, world: Option<&World>, context: Option<DrawContext>) -> bool {
+        self.for_world(world) && (context.is_none() || self.draw_context() == context)
+    }
+
+    fn with_draw_context(&self, context: DrawContext) -> io::Result<Self> {
+        if self.draw_context() == Some(context) {
+            return Ok(self.clone());
+        }
+        let mut text: String = self
+            .text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with(DRAW_CONTEXT_LABEL))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        text.push_str(&format!("{DRAW_CONTEXT_LABEL} {}\n", context.as_str()));
+        Self::parse(&self.name, &text)
+    }
+
     pub fn short_hashes(&self) -> String {
         format!(
             "{}-{}-{}",
@@ -410,11 +474,23 @@ impl Targets {
         })
     }
 
-    pub fn approve(&mut self, report: &Report, world: Option<&World>) -> io::Result<()> {
+    pub fn approve(
+        &mut self,
+        report: &Report,
+        world: Option<&World>,
+        context: Option<DrawContext>,
+    ) -> io::Result<()> {
         let mut report = report.with_world(world)?;
+        if let Some(context) = context {
+            report = report.with_draw_context(context)?;
+        }
+        if let Some(context) = report.draw_context() {
+            report.name = format!("{}{}", context.filename_prefix(), report.name);
+        }
         if let Some(id) = &report.world_id {
             report.name = format!("{id}-{}", report.name);
         }
+        let report = Report::parse(&report.name, &report.text)?;
         fs::create_dir_all(&self.directory)?;
         atomic_file(&self.directory.join(&report.name), report.text.as_bytes())?;
         self.user.retain(|item| item.name != report.name);
@@ -426,12 +502,15 @@ impl Targets {
         &mut self,
         name: &str,
         world: Option<&World>,
+        context: Option<DrawContext>,
         ipc: &Ipc,
     ) -> io::Result<Report> {
         let index = self
             .user
             .iter()
-            .position(|report| report.name == name && report.for_world(world))
+            .position(|report| {
+                report.name == name && report.for_world(world) && report.accepts_context(context)
+            })
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "承認済み対象が見つかりません")
             })?;
@@ -441,6 +520,10 @@ impl Targets {
             .and_then(|id| approved.name.strip_prefix(id))
             .and_then(|rest| rest.strip_prefix('-'))
             .unwrap_or(&approved.name);
+        let name = approved
+            .draw_context()
+            .and_then(|context| name.strip_prefix(context.filename_prefix()))
+            .unwrap_or(name);
         let candidate = Report::parse(name, &approved.text)?;
         ipc.write_suggestion(&candidate)?;
         let path = self.directory.join(&approved.name);
@@ -453,11 +536,15 @@ impl Targets {
         Ok(candidate)
     }
 
-    pub fn has_approval(&self, report: &Report, world: Option<&World>) -> bool {
-        self.bundled
-            .iter()
-            .chain(&self.user)
-            .any(|approved| approved.for_world(world) && approved.draw_key() == report.draw_key())
+    pub fn has_approval(
+        &self,
+        report: &Report,
+        world: Option<&World>,
+        context: Option<DrawContext>,
+    ) -> bool {
+        self.bundled.iter().chain(&self.user).any(|approved| {
+            approved.applies_to(world, context) && approved.draw_key() == report.draw_key()
+        })
     }
 
     pub fn update_user_subdivision(
@@ -481,9 +568,13 @@ impl Targets {
         Ok(())
     }
 
-    pub fn active(&self, world: Option<&World>) -> Vec<&Report> {
-        let bundled = self.bundled.iter().filter(|r| r.for_world(world));
-        let user: Vec<_> = self.user.iter().filter(|r| r.for_world(world)).collect();
+    pub fn active(&self, world: Option<&World>, context: Option<DrawContext>) -> Vec<&Report> {
+        let bundled = self.bundled.iter().filter(|r| r.applies_to(world, context));
+        let user: Vec<_> = self
+            .user
+            .iter()
+            .filter(|r| r.applies_to(world, context))
+            .collect();
         let mut active: Vec<_> = bundled
             .filter(|report| {
                 !user.iter().any(|candidate| {
@@ -701,12 +792,12 @@ mod tests {
             id: bundled.world_id().unwrap().into(),
             name: None,
         };
-        targets.approve(&bundled, Some(&world))?;
+        targets.approve(&bundled, Some(&world), None)?;
 
         let user_name = targets.user[0].name.clone();
         targets.update_user_subdivision(&user_name, "", true, "1")?;
         let mut targets = Targets::load(&config)?;
-        let active = targets.active(Some(&world));
+        let active = targets.active(Some(&world), None);
         let active = active
             .iter()
             .find(|report| report.key == bundled.key)
@@ -740,7 +831,7 @@ mod tests {
         let config = tmp.path().join("config.json");
         let mut targets = Targets::load(&config)?;
         assert_eq!(targets.bundled.len(), BUNDLED_TARGETS.len());
-        assert!(targets.active(None).is_empty());
+        assert!(targets.active(None, None).is_empty());
         let original = targets.bundled[0].clone();
         let world = World {
             id: original.world_id.clone().unwrap(),
@@ -748,11 +839,11 @@ mod tests {
         };
         let edited = original.with_manual_world_size("10000")?;
         assert!(original.with_manual_world_size("NaN").is_err());
-        targets.approve(&edited, Some(&world))?;
+        targets.approve(&edited, Some(&world), None)?;
 
         let targets = Targets::load(&config)?;
         let matches: Vec<_> = targets
-            .active(Some(&world))
+            .active(Some(&world), None)
             .into_iter()
             .filter(|report| report.key == original.key)
             .collect();
@@ -839,7 +930,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [6, 6, 6]
         );
-        targets.approve(&report, Some(&world))?;
+        targets.approve(&report, Some(&world), None)?;
 
         let name = targets.user[0].name.clone();
         assert!(
@@ -884,13 +975,13 @@ mod tests {
             name: Some("Test world".into()),
         };
 
-        targets.approve(&report, Some(&world))?;
+        targets.approve(&report, Some(&world), None)?;
         let saved_name = targets.user[0].name.clone();
         let saved_path = targets.directory.join(&saved_name);
         let mut ipc = Ipc::open(&tmp.path().join("ipc"))?;
         assert!(
             targets
-                .return_to_suggestions(&saved_name, Some(&world), &ipc)
+                .return_to_suggestions(&saved_name, Some(&world), None, &ipc)
                 .is_err()
         );
         assert!(saved_path.is_file());
@@ -903,22 +994,110 @@ mod tests {
         )?;
         assert!(
             targets
-                .return_to_suggestions(&saved_name, None, &ipc)
+                .return_to_suggestions(&saved_name, None, None, &ipc)
                 .is_err()
         );
-        let restored = targets.return_to_suggestions(&saved_name, Some(&world), &ipc)?;
+        let restored = targets.return_to_suggestions(&saved_name, Some(&world), None, &ipc)?;
         assert!(targets.user.is_empty());
         assert!(!saved_path.exists());
         assert_eq!(restored.name, report.name);
         assert_eq!(restored.manual_world_size(), Some("1200"));
         assert_eq!(
-            ipc.suggestions(|candidate| !targets.has_approval(candidate, Some(&world)))?,
+            ipc.suggestions(|candidate| !targets.has_approval(candidate, Some(&world), None))?,
             [restored.clone()]
         );
 
-        targets.approve(&restored, Some(&world))?;
+        targets.approve(&restored, Some(&world), None)?;
         assert_eq!(targets.user[0].name, saved_name);
         assert_eq!(targets.user[0].manual_world_size(), Some("1200"));
+        Ok(())
+    }
+
+    #[test]
+    fn saves_and_publishes_approvals_for_the_current_draw_context() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("config.json");
+        let mut targets = Targets::load(&config)?;
+        let bundled = targets.bundled[0].clone();
+        let world = World {
+            id: bundled.world_id().unwrap().into(),
+            name: None,
+        };
+        let text = bundled
+            .text
+            .lines()
+            .filter(|line| !line.starts_with(DRAW_CONTEXT_LABEL))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace(
+                field(&bundled.text, "# VS SHA-1:").unwrap(),
+                &"a".repeat(40),
+            );
+        let candidate = Report::parse("same-draw.conf", &text)?;
+        let desktop = DrawContext::from_client_mode(ClientMode::Desktop);
+        let vr = DrawContext::from_client_mode(ClientMode::Vr);
+        assert_eq!(
+            DrawContext::from_client_mode(ClientMode::VrInitializing),
+            None
+        );
+        assert!(targets.has_approval(&bundled, Some(&world), desktop));
+        assert!(!targets.has_approval(&bundled, Some(&world), vr));
+
+        targets.approve(&candidate, Some(&world), None)?;
+        assert!(!targets.has_approval(&candidate, Some(&world), desktop));
+        assert!(!targets.has_approval(&candidate, Some(&world), vr));
+        targets.approve(&candidate, Some(&world), desktop)?;
+        targets.approve(&candidate, Some(&world), vr)?;
+
+        let mut targets = Targets::load(&config)?;
+        assert_eq!(targets.user.len(), 3);
+        for context in [None, desktop, vr] {
+            assert!(
+                targets
+                    .user
+                    .iter()
+                    .any(|report| report.draw_context() == context)
+            );
+        }
+        let mut ipc = Ipc::open(&tmp.path().join("ipc"))?;
+        for context in [desktop, vr] {
+            let active = targets.active(Some(&world), context);
+            assert!(active.iter().all(|report| report.draw_context() == context));
+            assert_eq!(
+                active
+                    .iter()
+                    .filter(|report| report.draw_key() == candidate.draw_key())
+                    .count(),
+                1
+            );
+            ipc.publish(Settings::default(), &active, &[], AnalysisStatus::Waiting)?;
+            let session = ipc.session.as_ref().unwrap().path();
+            let packet = fs::read_to_string(session.join("profiles"))?;
+            for record in packet.split_terminator('\x1e') {
+                assert_eq!(
+                    field(record, DRAW_CONTEXT_LABEL),
+                    context.map(DrawContext::as_str)
+                );
+            }
+        }
+
+        let vr_name = targets
+            .user
+            .iter()
+            .find(|report| report.draw_context() == vr)
+            .unwrap()
+            .name
+            .clone();
+        assert!(
+            targets
+                .return_to_suggestions(&vr_name, Some(&world), desktop, &ipc)
+                .is_err()
+        );
+        let restored = targets.return_to_suggestions(&vr_name, Some(&world), vr, &ipc)?;
+        assert_eq!(restored.name, candidate.name);
+        assert_eq!(restored.draw_context(), vr);
+        assert!(targets.has_approval(&candidate, Some(&world), desktop));
+        assert!(!targets.has_approval(&candidate, Some(&world), vr));
         Ok(())
     }
 
@@ -937,7 +1116,7 @@ mod tests {
             name: None,
         };
         let candidate = Report::parse("renamed-bundled.conf", &bundled.text)?;
-        assert!(targets.has_approval(&candidate, Some(&world)));
+        assert!(targets.has_approval(&candidate, Some(&world), None));
 
         let user = Report::parse(
             "user.conf",
@@ -946,11 +1125,11 @@ mod tests {
                 &"f".repeat(40),
             ),
         )?;
-        assert!(!targets.has_approval(&user, Some(&world)));
-        targets.approve(&user, Some(&world))?;
+        assert!(!targets.has_approval(&user, Some(&world), None));
+        targets.approve(&user, Some(&world), None)?;
         let renamed = Report::parse("renamed-user.conf", &user.text)?;
-        assert!(targets.has_approval(&renamed, Some(&world)));
-        assert!(!targets.has_approval(&renamed, None));
+        assert!(targets.has_approval(&renamed, Some(&world), None));
+        assert!(!targets.has_approval(&renamed, None, None));
         Ok(())
     }
 
@@ -1016,15 +1195,15 @@ mod tests {
             id: "wrld_29917391-8f96-4fd3-b65b-cf4d2f125160".into(),
             name: Some("凍空の夜想曲".into()),
         };
-        let bundled_active = targets.active(Some(&world));
+        let bundled_active = targets.active(Some(&world), None);
         let bundled = bundled_active[0].clone();
         let active_before = bundled_active.len();
         let approved_before = targets.approved().count();
-        targets.approve(&bundled, Some(&world))?;
+        targets.approve(&bundled, Some(&world), None)?;
         let name = targets.user[0].name.clone();
         targets.update_user_subdivision(&name, "", false, "5")?;
         assert_eq!(targets.approved().count(), approved_before + 1);
-        let active = targets.active(Some(&world));
+        let active = targets.active(Some(&world), None);
         assert_eq!(active.len(), active_before);
         assert!(
             active
